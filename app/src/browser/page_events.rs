@@ -102,7 +102,6 @@ impl BrowserWindow {
         match event {
             WebviewEvent::Message(message) => {
                 self.on_idle_answer(tab_id, message, cx);
-                self.on_float_answer(tab_id, message, cx);
                 self.on_orbit_page_message(tab_id, message, window, cx);
                 self.on_page_message(tab_id, message, window, cx)
             }

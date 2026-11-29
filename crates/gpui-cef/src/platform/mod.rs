@@ -29,6 +29,16 @@ pub fn saves_passwords() -> bool {
     false
 }
 
+/// Whether the browser can float a page's video by itself, with no click
+/// given to the page: the CEF in use is one built with the patches in
+/// `patches/cef`. Known once [`Runtime::start`] has returned.
+pub fn floats_videos() -> bool {
+    #[cfg(target_os = "macos")]
+    return imp::float::connected();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 /// The engine's versions, CEF's and then Chromium's: `("156.0.31+ge603d97",
 /// "156.0.8078.100")`. They are the ones the `cef` crate's bindings were made
 /// for, which the framework in the bundle has to match to load at all. `None`

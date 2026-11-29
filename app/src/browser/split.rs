@@ -543,11 +543,18 @@ impl BrowserWindow {
             if let Some((id, webview)) = leaving {
                 let shown = this.links.splits.shown.as_ref().map(|(id, _)| *id);
                 if this.active != Some(id) && shown != Some(id) {
+                    // Out of a split, or replaced in one: as for any tab left.
+                    if !this.is_page_fullscreen() {
+                        this.float_video_of(id, cx);
+                    }
                     webview.read(cx).set_hidden(true);
                 }
             }
             match page {
-                Some((_, webview)) => webview.read(cx).set_hidden(false),
+                Some((id, webview)) => {
+                    webview.read(cx).set_hidden(false);
+                    this.land_video_of(id, cx);
+                }
                 // Never opened: the next render shows it.
                 None => {
                     if let Some(id) = wanted {
@@ -937,7 +944,9 @@ impl BrowserWindow {
         };
         self.note_arrival(newcomer);
         self.slide_split_open(newcomer);
+        // Both show now, and either may have a video that floated.
         self.land_video_of(dragged, cx);
+        self.land_video_of(target, cx);
         true
     }
 

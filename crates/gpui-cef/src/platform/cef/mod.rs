@@ -14,6 +14,7 @@
 
 mod copy;
 pub mod devtools_pipe;
+pub(crate) mod float;
 mod handlers;
 mod ime;
 mod input;
@@ -183,6 +184,7 @@ impl Runtime {
             .and_then(|exe| framework_binary(&exe));
         if let Some(framework) = framework {
             passwords::connect(&framework);
+            float::connect(&framework);
         }
 
         // CEF does nothing between pages unless it is driven, and there may
@@ -1375,6 +1377,22 @@ impl Webview {
         if let Some(host) = self.host() {
             host.start_download(Some(&url.into()));
         }
+    }
+
+    /// Floats the page's playing video, as the browser's own media controls
+    /// would: see [`crate::floats_videos`]. Says whether there was one.
+    pub fn float_video(&self) -> bool {
+        float::float(self.shared.browser_id())
+    }
+
+    /// Whether the page has a video [`Self::float_video`] would float now.
+    pub fn can_float_video(&self) -> bool {
+        float::can_float(self.shared.browser_id())
+    }
+
+    /// Puts back whatever of the page is floating. Says whether anything was.
+    pub fn unfloat_video(&self) -> bool {
+        float::unfloat(self.shared.browser_id())
     }
 
     /// Holds the page where it is: its main frame goes nowhere but to the

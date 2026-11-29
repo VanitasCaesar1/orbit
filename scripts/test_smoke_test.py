@@ -615,8 +615,6 @@ class Sources(unittest.TestCase):
         sites = self.source("app/src/site_settings.rs")
         self.assertIn(f'join("{smoke.SITES_FILE}")', sites)
         self.assertIn('site.insert(kind.into(), Value::Bool(allowed));', sites)
-        floating = self.source("app/src/browser/pip.rs")
-        self.assertIn(f'other: Some("{smoke.FLOATS}")', floating)
 
     def test_orbits_pages_have_what_the_checks_read(self):
         pages = {

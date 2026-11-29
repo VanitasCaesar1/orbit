@@ -141,11 +141,17 @@ fn remove(sites: &mut Map<String, Value>, origin: &str, kind: &str) -> bool {
     removed
 }
 
+/// A permission no longer asked for, left out of what is shown.
+const RETIRED: &str = "float videos";
+
 fn permissions_of(site: &Value) -> Vec<SitePermission> {
     let mut permissions: Vec<_> = site
         .as_object()
         .into_iter()
         .flatten()
+        // Kept by 0.1.3 and before, when a site had to float a video once
+        // before its videos floated by themselves. Nothing asks it now.
+        .filter(|(kind, _)| kind.as_str() != RETIRED)
         .filter_map(|(kind, allowed)| {
             Some(SitePermission {
                 kind: kind.clone(),

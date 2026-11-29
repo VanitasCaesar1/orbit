@@ -607,9 +607,8 @@ EXTENSIONS_DIR = "Extensions"
 SESSION_FILE = "session.json"
 PREFS_FILE = "ui-preferences.json"
 SETTINGS_FILE = "settings.json"
-# What each site has been allowed, and the name of being let to float videos.
+# What each site has been allowed.
 SITES_FILE = "site-permissions.json"
-FLOATS = "float videos"
 # Chromium's lock on the profile, which a clean quit takes away.
 LOCK_FILE = "SingletonLock"
 # SAVE_DELAY in app/src/browser/session.rs: a change reaches the session file
@@ -2066,19 +2065,10 @@ def check_picture_in_picture_command(ctx):
             f"{ctx.said(mark)}. If picture-in-picture failed too, the engine "
             "cannot float a video at all; if not, the command's click did not count"
         )
-    # Having floated one here is what lets this site's videos float by
-    # themselves, and the page's word that it did is how Orbit knows.
-    sites = ctx.profile_file(SITES_FILE)
-    kept = lambda: [site for site in dicts(list(read_json(sites).values())) if site.get(FLOATS)]
-    if not wait_until(kept, 5, 0.2):
-        raise Failed(
-            f"the video floated, but {SITES_FILE} does not have the site down "
-            f"as one whose videos float: {read_json(sites)}"
-        )
     mark = ctx.command("Picture in Picture")
     if not wait_until(lambda: page.peek("document.pictureInPictureElement === null"), 8, 0.2):
         raise Failed(f"the video floated, and the command did not put it back{ctx.said(mark)}")
-    return "the command floated the page's video, kept its site, and put it back"
+    return "the command floated the page's video and put it back"
 
 
 @check("new-window", "New Window opens a second window")
@@ -2203,6 +2193,80 @@ def press_escape(ctx):
         "end tell"
     )
     return run_osascript(["-e", script]) or None
+
+
+# A short video with sound, from scripts/testdata/float.mp4, playing in a loop.
+PLAY_VIDEO = r"""(async (data) => {
+  const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+  const video = Object.assign(document.createElement('video'), {
+    src: URL.createObjectURL(new Blob([bytes], {type: 'video/mp4'})), loop: true});
+  video.style.cssText = 'width: 320px; height: 180px';
+  document.body.append(video);
+  await video.play();
+  return 'playing';
+})(%s)"""
+
+
+@check("float-video", "A video with sound floats on leaving its tab and lands on return")
+def check_float_video(ctx):
+    page = ctx.fresh_tab("float")
+    if page.eval(
+        PLAY_VIDEO % json.dumps(base64.b64encode((ROOT / "scripts/testdata/float.mp4").read_bytes()).decode()),
+        await_promise=True, gesture=True) != "playing":
+        raise Failed("the test video did not play")
+    # Orbit hears a tab only once CEF says it is audible.
+    time.sleep(2)
+    ctx.fresh_tab("away", opener=page)
+    floating = "!!document.pictureInPictureElement"
+    if not wait_until(lambda: page.eval(floating), 5, 0.2):
+        raise Failed("leaving the tab did not float its video")
+    mark = ctx.command("Close Tab")
+    if not wait_until(lambda: not page.eval(floating), 5, 0.2):
+        raise Failed(f"coming back to the tab left the video floating{ctx.said(mark)}")
+    return "floated on leaving, back in the page on return"
+
+
+# A page that floats its video itself, on the media session's action, and
+# notes what it was given when asked.
+OWN_HANDLER = """(() => {
+  window.smokeAsked = [];
+  navigator.mediaSession.setActionHandler('enterpictureinpicture', details => {
+    smokeAsked.push({details: JSON.stringify(details), active: navigator.userActivation.isActive});
+    document.querySelector('video').requestPictureInPicture()
+      .catch(error => smokeAsked.push({error: error.name}));
+  });
+  return 1;
+})()"""
+
+
+@check("float-video-own-handler", "A page that floats its own video is asked, and given no click")
+def check_float_video_own_handler(ctx):
+    page = ctx.fresh_tab("float-own")
+    page.eval(OWN_HANDLER)
+    if page.eval(
+        PLAY_VIDEO % json.dumps(base64.b64encode((ROOT / "scripts/testdata/float.mp4").read_bytes()).decode()),
+        await_promise=True, gesture=True) != "playing":
+        raise Failed("the test video did not play")
+    # Until the activation from starting it has run out (5 seconds), so that
+    # any the page has after is what floating gave it.
+    time.sleep(6)
+    if page.eval("navigator.userActivation.isActive"):
+        raise Failed("the page still had its activation from starting the video")
+    # Away without a click in the page.
+    ctx.tab_in_front("away-own")
+    asked = wait_until(lambda: page.eval("smokeAsked.length ? smokeAsked : null"), 5, 0.2)
+    if not asked:
+        raise Failed("leaving the tab did not ask the page to float its video")
+    if any(entry.get("active") for entry in asked):
+        raise Failed(f"the page was given a user activation to float with: {asked}")
+    # The leave to float it, given without a click, has to be enough.
+    if not wait_until(lambda: page.eval("!!document.pictureInPictureElement"), 5, 0.2):
+        said = page.eval("smokeAsked")
+        raise Failed(f"the page was asked but its video did not float: {said}")
+    mark = ctx.command("Close Tab")
+    if not wait_until(lambda: not page.eval("!!document.pictureInPictureElement"), 5, 0.2):
+        raise Failed(f"coming back to the tab left the video floating{ctx.said(mark)}")
+    return f"asked with no activation ({asked[0].get('details')}), floated, and back on return"
 
 
 # After everything that needs a working window: an unanswered print dialog

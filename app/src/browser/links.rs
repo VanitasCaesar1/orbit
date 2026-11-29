@@ -534,6 +534,12 @@ impl BrowserWindow {
 
     /// What of `tab`, on its way out of this window, goes with it.
     pub(super) fn carry_tab(&mut self, tab: &Tab, window: &Window, cx: &mut App) -> Carried {
+        // The window it goes to shows it: a video this one floated goes back.
+        if self.floated.remove(&tab.id) {
+            if let Some(webview) = &tab.webview {
+                webview.read(cx).unfloat_video();
+            }
+        }
         Carried {
             from: window
                 .window_handle()

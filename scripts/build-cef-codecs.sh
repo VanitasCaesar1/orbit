@@ -8,7 +8,8 @@
 #   scripts/build-cef-codecs.sh --package ARCHIVE  only package a finished build
 #
 # ORBIT_CEF_WORK is where Chromium is checked out, ORBIT_CEF_OUTPUT where the
-# result goes. Running it again picks up where a failed build stopped. The
+# result goes, and ORBIT_CEF_GN_EXTRA adds GN arguments for one build.
+# Running it again picks up where a failed build stopped. The
 # disk check then counts what the build already took against what it needs;
 # ORBIT_CEF_DISK_GB sets another figure.
 #
@@ -142,7 +143,10 @@ build() {
     echo "the Chromium checkout in $WORK/chromium never finished, starting it again"
     rm -rf "$WORK/chromium"
   fi
-  export GN_DEFINES="$GN_DEFINES_FOR_CODECS"
+  # ORBIT_CEF_GN_EXTRA adds to them for one build, such as
+  # thin_lto_enable_cache=false on a Mac short of disk: the final link's
+  # ThinLTO cache grows past 40GB before it is pruned.
+  export GN_DEFINES="$GN_DEFINES_FOR_CODECS${ORBIT_CEF_GN_EXTRA:+ $ORBIT_CEF_GN_EXTRA}"
   export CEF_ARCHIVE_FORMAT=tar.bz2
   local automate=(
     python3 "$WORK/automate-git.py"

@@ -147,6 +147,18 @@ impl Webview {
         crate::MediaAccess::default()
     }
 
+    pub fn float_video(&self) -> bool {
+        false
+    }
+
+    pub fn can_float_video(&self) -> bool {
+        false
+    }
+
+    pub fn unfloat_video(&self) -> bool {
+        false
+    }
+
     pub fn hold_in_place(&self, _prefix: Option<String>) {}
 
     /// Not supported on this backend.

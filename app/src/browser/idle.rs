@@ -35,6 +35,7 @@ const HAS_WORK_IN_IT: &str = r#"(() => {
   const playing = m => !m.paused && !m.ended && !m.muted && m.volume > 0;
   const typed = f => f.type !== 'hidden' && f.value !== f.defaultValue;
   return [...document.querySelectorAll('audio, video')].some(playing)
+    || Boolean(document.pictureInPictureElement)
     || [...document.querySelectorAll('textarea, input')].some(typed);
 })()"#;
 
@@ -127,7 +128,10 @@ impl BrowserWindow {
             .map(|tab| TabUse {
                 id: tab.id,
                 pinned: tab.pinned,
-                in_use: self.shows_tab(tab.id) || self.dragging_tab == Some(tab.id),
+                // A floating video is being watched, wherever its page is.
+                in_use: self.shows_tab(tab.id)
+                    || self.dragging_tab == Some(tab.id)
+                    || self.floated.contains(&tab.id),
                 loaded: tab.webview.is_some(),
                 in_call: tab
                     .webview
@@ -214,6 +218,7 @@ impl BrowserWindow {
             let tab = self.spaces[space].tabs.remove(index);
             archived.push((tab.url(cx), tab.title(cx)));
             self.recent.retain(|recent| *recent != id);
+            self.floated.remove(&id);
         }
         let count = archived.len();
         crate::archive::add(archived, now);
@@ -264,6 +269,8 @@ impl BrowserWindow {
         if self.shows_tab(id) {
             return;
         }
+        // Its page goes, and any video floating from it with it.
+        self.floated.remove(&id);
         let Some(tab) = self.tab_mut(id) else {
             return;
         };

@@ -14,7 +14,7 @@
 //! there.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -801,9 +801,9 @@ pub struct BrowserWindow {
     /// The tab being renamed, and its name so far.
     tab_edit: Option<(u64, LineEdit)>,
     tab_edit_focus: FocusHandle,
-    /// The page the Picture in Picture command was last used on, until it
-    /// says whether a video went up.
-    float_asked: Option<pip::FloatAsked>,
+    /// Tabs whose video Orbit floated when they were left, to put back when
+    /// they show again.
+    floated: HashSet<u64>,
     /// The tab waiting for its profile to load, to be shown once it has.
     waiting_for_profile: Option<u64>,
     /// A showing tab that lost its page to a change of profile, to load again.
@@ -901,7 +901,7 @@ impl BrowserWindow {
             folder_edit_focus: cx.focus_handle(),
             tab_edit: None,
             tab_edit_focus: cx.focus_handle(),
-            float_asked: None,
+            floated: HashSet::new(),
             waiting_for_profile: None,
             reload_in_profile: None,
             profile_extensions: HashMap::new(),
@@ -1912,6 +1912,8 @@ impl BrowserWindow {
     /// Moves on from a tab that was just unloaded or removed.
     fn leave_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.recent.retain(|recent| *recent != id);
+        // Its page, and any video floating from it, went with it.
+        self.floated.remove(&id);
         if self.active == Some(id) {
             self.active = None;
             self.close_find(window, cx);

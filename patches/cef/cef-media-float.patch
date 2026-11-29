@@ -1,0 +1,181 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 4d5ed330a..f0c09e2c3 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -671,6 +671,8 @@ source_set("libcef_static") {
+     "libcef/browser/main_runner.h",
+     "libcef/browser/media_access_query.cc",
+     "libcef/browser/media_access_query.h",
++    "libcef/browser/embedder_media.cc",
++    "libcef/browser/embedder_media.h",
+     "libcef/browser/media_router/media_route_impl.cc",
+     "libcef/browser/media_router/media_route_impl.h",
+     "libcef/browser/media_router/media_router_impl.cc",
+@@ -1039,6 +1041,7 @@ source_set("libcef_static") {
+     "//net",
+     "//pdf",
+     "//printing/buildflags",
++    "//services/media_session/public/mojom",
+     "//services/network:network_service",
+     "//services/network/public/cpp",
+     "//services/service_manager/public/cpp",
+diff --git a/libcef/browser/embedder_media.cc b/libcef/browser/embedder_media.cc
+new file mode 100644
+index 000000000..d11a4619c
+--- /dev/null
++++ b/libcef/browser/embedder_media.cc
+@@ -0,0 +1,104 @@
++// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
++// reserved. Use of this source code is governed by a BSD-style license that
++// can be found in the LICENSE file.
++
++#include "cef/libcef/browser/embedder_media.h"
++
++#include <algorithm>
++
++#include "cef/libcef/browser/browser_host_base.h"
++#include "cef/libcef/browser/thread_util.h"
++#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
++#include "content/browser/media/session/media_session_impl.h"
++#include "content/public/browser/media_session.h"
++#include "content/public/browser/web_contents.h"
++#include "services/media_session/public/mojom/media_session.mojom.h"
++
++namespace {
++
++content::WebContents* ContentsOf(int browser_id) {
++  auto browser = CefBrowserHostBase::GetBrowserForBrowserId(browser_id);
++  return browser ? browser->GetWebContents() : nullptr;
++}
++
++// The page's media session, if it has ever played anything.
++content::MediaSession* SessionOf(int browser_id) {
++  auto* contents = ContentsOf(browser_id);
++  return contents ? content::MediaSession::GetIfExists(contents) : nullptr;
++}
++
++// Whether the session offers Picture in Picture: it does for one player that
++// can float, or for a page that handles the action itself.
++bool CanFloat(content::MediaSession* session) {
++  const auto actions = session->GetMediaSessionActionsSync();
++  return std::find(actions.begin(), actions.end(),
++                   media_session::mojom::MediaSessionAction::
++                       kEnterPictureInPicture) != actions.end();
++}
++
++}  // namespace
++
++CEF_EXPORT int orbit_media_can_float(int browser_id) {
++  CEF_REQUIRE_UIT_RETURN(0);
++  auto* session = SessionOf(browser_id);
++  return session && CanFloat(session) ? 1 : 0;
++}
++
++CEF_EXPORT int orbit_media_float(int browser_id) {
++  CEF_REQUIRE_UIT_RETURN(0);
++  auto* contents = ContentsOf(browser_id);
++  auto* session = SessionOf(browser_id);
++  if (!session || !CanFloat(session)) {
++    return 0;
++  }
++  // Only a page playing sound floats, as the browser hears it, not as the
++  // page says: a page could claim to be playing to be handed leave to open
++  // a window over everything.
++  if (!contents->IsCurrentlyAudible()) {
++    return 0;
++  }
++  // Whatever floats already, here or in any other page, the user's own
++  // included, stays: there is only one window to float in.
++  if (contents->HasPictureInPictureVideo() ||
++      contents->HasPictureInPictureDocument() ||
++      PictureInPictureWindowManager::GetInstance()->GetWebContents()) {
++    return 0;
++  }
++  auto* impl = static_cast<content::MediaSessionImpl*>(session);
++  if (impl->ShouldRouteAction(media_session::mojom::MediaSessionAction::
++                                  kEnterPictureInPicture)) {
++    // The page floats it itself. Asked as for a tab left behind, which
++    // gives it leave to float and nothing more; EnterPictureInPicture()
++    // would hand it a user activation, as for a click.
++    impl->EnterAutoPictureInPicture();
++  } else {
++    // The one player floats, and the page is told only that it did.
++    impl->EnterPictureInPicture();
++  }
++  return 1;
++}
++
++CEF_EXPORT int orbit_media_unfloat(int browser_id) {
++  CEF_REQUIRE_UIT_RETURN(0);
++  auto* contents = ContentsOf(browser_id);
++  if (!contents) {
++    return 0;
++  }
++  if (contents->HasPictureInPictureVideo()) {
++    auto* session = content::MediaSession::GetIfExists(contents);
++    if (!session) {
++      return 0;
++    }
++    session->ExitPictureInPicture();
++    return 1;
++  }
++  // A page that floats itself may have floated a whole document. The one
++  // window there is closes only if it is this page's.
++  auto* manager = PictureInPictureWindowManager::GetInstance();
++  if (contents->HasPictureInPictureDocument() &&
++      manager->GetWebContents() == contents) {
++    manager->ExitPictureInPicture();
++    return 1;
++  }
++  return 0;
++}
+diff --git a/libcef/browser/embedder_media.h b/libcef/browser/embedder_media.h
+new file mode 100644
+index 000000000..1f2ee83fc
+--- /dev/null
++++ b/libcef/browser/embedder_media.h
+@@ -0,0 +1,44 @@
++// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
++// reserved. Use of this source code is governed by a BSD-style license that
++// can be found in the LICENSE file.
++
++#ifndef CEF_LIBCEF_BROWSER_EMBEDDER_MEDIA_H_
++#define CEF_LIBCEF_BROWSER_EMBEDDER_MEDIA_H_
++#pragma once
++
++#include "cef/include/internal/cef_export.h"
++
++// Picture in Picture started by the browser, as Chrome's own media controls
++// start it: the page's playing video floats without a click being given to
++// the page, so the page can do nothing more than it could before. Chrome's
++// tab strip does this when a tab with a video is left; an embedder with its
++// own tabs calls these instead. They are found by name in the framework, and
++// are not part of the CEF API: nothing here goes through the translator.
++//
++// Call on the browser process UI thread, after CefInitialize. `browser_id`
++// is CefBrowser::GetIdentifier().
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// 1 if the browser's page has a video that can float now: one player, playing,
++// that allows Picture in Picture. Else 0.
++CEF_EXPORT int orbit_media_can_float(int browser_id);
++
++// Floats that video, and returns 1, or returns 0 if there is none to float,
++// the page plays no sound the browser hears, or anything floats already, in
++// this page or another. A page that handles the
++// media session's "enterpictureinpicture" action is asked to as for a hidden
++// tab ("contentoccluded"), which gives it no user activation. Floating is
++// asynchronous: the window may come a moment after this returns.
++CEF_EXPORT int orbit_media_float(int browser_id);
++
++// Puts back whatever of the browser's page is floating. 1 if anything was.
++CEF_EXPORT int orbit_media_unfloat(int browser_id);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif  // CEF_LIBCEF_BROWSER_EMBEDDER_MEDIA_H_

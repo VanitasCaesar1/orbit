@@ -99,7 +99,7 @@ unsafe extern "C" fn on_prompt_gone(_user_data: *mut c_void, browser: c_int, id:
 
 /// Looks `name` up in the framework CEF's loader opened. That was a local
 /// load, so the process-wide lookup does not see into it.
-fn symbol(framework: &Path, name: &CStr) -> Option<*mut c_void> {
+pub(crate) fn symbol(framework: &Path, name: &CStr) -> Option<*mut c_void> {
     let canonical = framework.canonicalize().ok();
     let found = [Some(framework), canonical.as_deref()]
         .into_iter()

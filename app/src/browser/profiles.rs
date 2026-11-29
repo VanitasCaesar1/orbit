@@ -237,6 +237,7 @@ impl BrowserWindow {
             return false;
         };
         webview.read(cx).set_hidden(true);
+        self.floated.remove(&tab.id);
         if self.active == Some(tab.id) {
             self.reload_in_profile = Some(tab.id);
         }
