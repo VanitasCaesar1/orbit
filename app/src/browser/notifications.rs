@@ -107,6 +107,9 @@ fn on_system_event(event: SystemEvent, cx: &mut App) {
             window
                 .update(cx, |this, window, cx| {
                     window.activate_window();
+                    // Something to show, as a link from another app is: a
+                    // first run ends, its page left as a tab.
+                    this.leave_onboarding(true, window, cx);
                     this.activate(tab, window, cx);
                     this.notify_page(tab, &delivery.page_id, "clicked", cx);
                 })

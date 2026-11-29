@@ -194,7 +194,7 @@ enum Outcome {
 }
 
 /// A call as an extension's host page passes it on.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 struct Call {
     id: String,
     method: String,
@@ -249,6 +249,9 @@ pub(crate) struct Hub {
     tab_ids: TabIds,
     /// Calls waiting for a new tab's id.
     later: Vec<Later>,
+    /// Calls that open something a first run has no room for, made while one
+    /// was under way: made again once it is done. See `after_onboarding`.
+    held: Vec<(String, Call, Instant)>,
     /// Tabs each extension has been pressed on, and the site each was on: what
     /// activeTab grants. Gone once the tab leaves that site.
     active_tabs: HashMap<String, HashMap<i64, String>>,
@@ -401,6 +404,45 @@ fn relaunch(cx: &mut App) {
         super::finish_session(cx);
         cx.quit();
     });
+}
+
+/// How long an extension waits for a call held for after a first run, as
+/// `HELD` in shim.js: a little less, so none opens once it has given up.
+const HELD_LIMIT: Duration = Duration::from_secs(29 * 60);
+
+/// Starts a host page again whose process ended: without it, its extension,
+/// or for Orbit's own all of Orbit's pages, can no longer say anything.
+fn restart_host(host: &Entity<Webview>, cx: &App) {
+    log::warn!("an extension's host page stopped: starting it again");
+    host.read(cx).reload();
+}
+
+/// A first run's window went without the run being done, as when quitting:
+/// what extensions asked for meanwhile is turned down rather than opened.
+pub(super) fn drop_held(cx: &mut App) {
+    for hub in all_hubs(cx) {
+        hub.update(cx, |hub, cx| {
+            for (extension, call, _) in std::mem::take(&mut hub.held) {
+                hub.reply(&extension, &call.id, Err(windows::NOT_YET.into()), cx);
+            }
+        });
+    }
+}
+
+/// A first run is done: what extensions asked for meanwhile can open now.
+pub(super) fn after_onboarding(cx: &mut App) {
+    for hub in all_hubs(cx) {
+        hub.update(cx, |hub, cx| {
+            for (extension, call, asked) in std::mem::take(&mut hub.held) {
+                // The extension stopped waiting for it long ago: see `HELD`
+                // in shim.js. Opened now, it would be nobody's.
+                if asked.elapsed() > HELD_LIMIT {
+                    continue;
+                }
+                hub.run_and_answer(&extension, &call, cx);
+            }
+        });
+    }
 }
 
 fn all_hubs(cx: &App) -> Vec<Entity<Hub>> {
@@ -684,7 +726,7 @@ impl Hub {
         if let Ok(folders) = crate::dev::var("ORBIT_DEV_EXTENSION") {
             let stage = |folder| extensions::stage(Path::new(folder), None);
             match folders.split(',').map(stage).collect() {
-                Ok(staged) => self.install(staged, cx),
+                Ok(staged) => self.install(staged, true, cx).detach(),
                 Err(error) => log::error!("ORBIT_DEV_EXTENSION: {error}"),
             }
         }
@@ -696,7 +738,7 @@ impl Hub {
                     .await;
                 match staged {
                     Ok(staged) => this
-                        .update(cx, |this, cx| this.install(vec![staged], cx))
+                        .update(cx, |this, cx| this.install(vec![staged], true, cx).detach())
                         .ok(),
                     Err(error) => {
                         log::error!("ORBIT_DEV_STORE_EXTENSION: {error}");
@@ -812,18 +854,25 @@ impl Hub {
         // Sent elsewhere it can no longer speak, and neither can its extension.
         let keep_home = cx.observe(&host, move |_, host, cx| {
             let host = host.read(cx);
-            if !host.is_loading() && !host.url().starts_with(&bridge) {
+            // On that very page, whatever follows it: another file of the
+            // bridge's folder could take messages in its name, though it is
+            // not running the script that sends them.
+            let page = host.url();
+            let page = page.split(['#', '?']).next().unwrap_or_default();
+            if !host.is_loading() && page != url {
                 log::warn!("an extension's host page was sent elsewhere");
                 log::debug!("it was sent to {}", host.url());
                 host.load_url(&url);
             }
         });
         if extensions::is_core(&info.dir) {
-            let messages = cx.subscribe(&host, |this, _, event: &WebviewEvent, cx| {
-                let WebviewEvent::Message(message) = event else {
-                    return;
-                };
-                this.on_core_message(message, cx);
+            let messages = cx.subscribe(&host, |this, host, event: &WebviewEvent, cx| {
+                match event {
+                    WebviewEvent::Message(message) => this.on_core_message(message, cx),
+                    // Orbit's pages speak through it, the welcome page too.
+                    WebviewEvent::Crashed(_) => restart_host(&host, cx),
+                    _ => {}
+                }
             });
             // Orbit's own pages live in the main profile only.
             if self.is_main() {
@@ -834,12 +883,14 @@ impl Hub {
             return;
         }
         let extension = id.clone();
-        let messages = cx.subscribe(&host, move |this, _, event: &WebviewEvent, cx| {
-            let WebviewEvent::Message(message) = event else {
-                return;
-            };
-            this.on_call(&extension, message, cx);
-        });
+        let messages = cx.subscribe(
+            &host,
+            move |this, host, event: &WebviewEvent, cx| match event {
+                WebviewEvent::Message(message) => this.on_call(&extension, message, cx),
+                WebviewEvent::Crashed(_) => restart_host(&host, cx),
+                _ => {}
+            },
+        );
         self.extensions.retain(|extension| extension.id != id);
         self.extensions.push(Extension {
             id,
@@ -1054,6 +1105,15 @@ impl Hub {
             self.close_popup(cx);
         }
         self.close_windows_of(extension, cx);
+        // Asked for by a run of it that is over: turned down, for any part of
+        // it still waiting.
+        let (held, kept) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(owner, ..)| owner == extension);
+        self.held = kept;
+        for (_, call, _) in held {
+            self.reply(extension, &call.id, Err(windows::NOT_YET.into()), cx);
+        }
         update_menus(|menus| menus.remove_all(extension));
         self.active_tabs.remove(extension);
         self.badges.retain(|(owner, _), _| owner != extension);
@@ -1138,6 +1198,11 @@ impl Hub {
             log::warn!("{extension} sent something that is not a call");
             return;
         };
+        self.run_and_answer(extension, &call, cx);
+    }
+
+    fn run_and_answer(&mut self, extension: &str, call: &Call, cx: &mut Context<Self>) {
+        let call = call.clone();
         match self.run_call(extension, &call, cx) {
             Ok(Outcome::Done(value)) => self.reply(extension, &call.id, Ok(value), cx),
             Ok(Outcome::Opened(waiting)) => self.later.push(Later {
@@ -1150,6 +1215,22 @@ impl Hub {
             Err(error) => self.reply(extension, &call.id, Err(error), cx),
         }
         self.schedule_sync(cx);
+    }
+
+    /// Whether the window an extension's popup, panel or command would go to
+    /// is a first run, which has room for none of them. Another window, an
+    /// agent's say, is the browser as ever.
+    fn first_run_in_front(&self, cx: &App) -> bool {
+        self.focused_window(cx)
+            .is_some_and(|(_, handle)| handle.read(cx).is_ok_and(|this| this.is_onboarding()))
+    }
+
+    /// Tells an extension its call is kept for later, so it waits longer.
+    fn hold(&self, extension: &str, call: &str, cx: &App) {
+        let script = format!("__orbitHold({})", Value::from(call));
+        if let Some(extension) = self.extension(extension) {
+            extension.host.read(cx).eval(&script);
+        }
     }
 
     fn reply(&self, extension: &str, call: &str, result: Result<Value, String>, cx: &App) {
@@ -1309,15 +1390,29 @@ impl Hub {
             }
             "tabs.create" => self.create_tab(extension, first, cx),
             "tabs.remove" => {
-                for id in first
+                let ids: Vec<i64> = first
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_i64)
-                {
+                    .collect();
+                // All or none, as Chrome checks them all first.
+                if ids.iter().any(|id| self.holds_welcome(*id, cx)) {
+                    return Err(windows::NOT_YET.into());
+                }
+                for id in ids {
                     self.close_tab(id, cx);
                 }
                 done(Value::Null)
+            }
+            // Asked by the shim before what it does with Chromium itself:
+            // reloading a tab, going back or forward in it, unloading it.
+            "tabs.mayChange" => {
+                let id = first.as_i64().ok_or("no tab id")?;
+                match self.holds_welcome(id, cx) {
+                    true => Err(windows::NOT_YET.into()),
+                    false => done(Value::Null),
+                }
             }
             "tabs.update" => {
                 let id = first.as_i64().ok_or("no tab id")?;
@@ -1325,6 +1420,24 @@ impl Hub {
                     .map(Outcome::Done)
             }
             "tabs.captureVisibleTab" => self.capture_tab(extension, &call.id, first, second, cx),
+            // A popup asked for during a first run waits for it to be done,
+            // to open in a window of its own as it would have.
+            "windows.create"
+                if crate::browser::onboarding_under_way() && windows::is_popup(first) =>
+            {
+                // One each: the newest stands for the rest, which are told no,
+                // or an extension asking on every tab that loads behind the
+                // welcome page would open a window for each when it is done.
+                let older = self.held.iter().position(|(owner, ..)| owner == extension);
+                if let Some(index) = older {
+                    let (_, older, _) = self.held.remove(index);
+                    self.reply(extension, &older.id, Err(windows::NOT_YET.into()), cx);
+                }
+                self.held
+                    .push((extension.to_string(), call.clone(), Instant::now()));
+                self.hold(extension, &call.id, cx);
+                Ok(Outcome::Pending)
+            }
             "windows.create" => self.create_window(extension, first, cx),
             "windows.update" => {
                 let id = first.as_i64().ok_or("no window id")?;
@@ -1340,13 +1453,25 @@ impl Hub {
             }
             "windows.remove" => {
                 let id = first.as_i64().ok_or("no window id")?;
+                let onboarding = |handle: &WindowHandle<BrowserWindow>| {
+                    handle.read(cx).is_ok_and(|this| this.is_onboarding())
+                };
                 if id >= TAB_WINDOW_BASE {
-                    self.close_tab(id - TAB_WINDOW_BASE, cx);
+                    if !self.close_tab(id - TAB_WINDOW_BASE, cx) {
+                        return Err(windows::NOT_YET.into());
+                    }
+                } else if self
+                    .windows
+                    .iter()
+                    .any(|(window, handle)| *window == id && onboarding(handle))
+                {
+                    // A first run's window is the whole browser.
+                    return Err(windows::NOT_YET.into());
                 } else if self.is_sign_in_window(id) {
                     return Err(format!("No window with id: {id}"));
                 } else if !self.close_page_window(id, cx) {
-                    if let Some((_, handle)) = self.windows.iter().find(|(window, _)| *window == id)
-                    {
+                    let window = self.windows.iter().find(|(window, _)| *window == id);
+                    if let Some((_, handle)) = window {
                         handle
                             .update(cx, |_, window, _| window.remove_window())
                             .ok();
@@ -1360,6 +1485,11 @@ impl Hub {
                 done(Value::Null)
             }
             "action.openPopup" => {
+                // Over a first run's welcome page there is no address bar
+                // for it to hang from, nor anything of the browser to use.
+                if self.first_run_in_front(cx) {
+                    return Err(windows::NOT_YET.into());
+                }
                 let (page, anchor) = (self.popup_page(extension, cx), self.default_anchor(cx));
                 let page = page.ok_or("This extension has no popup")?;
                 self.open_popup(extension, &page, anchor, cx);
@@ -1367,6 +1497,10 @@ impl Hub {
             }
             "sidePanel.open" => {
                 needs("sidePanel")?;
+                // No room beside a first run's welcome page.
+                if self.first_run_in_front(cx) {
+                    return Err(windows::NOT_YET.into());
+                }
                 self.open_panel(extension, first, cx)?;
                 done(Value::Null)
             }
@@ -1516,14 +1650,27 @@ impl Hub {
         })
     }
 
-    fn close_tab(&mut self, id: i64, cx: &mut Context<Self>) {
+    /// Closes the tab extensions call `id`. Says no, closing nothing, for a
+    /// first run's welcome page: it is all its window has.
+    fn close_tab(&mut self, id: i64, cx: &mut Context<Self>) -> bool {
         if let Some(window) = self.page_window_with_tab(id, cx) {
             self.close_page_window(window, cx);
         } else if let Some((handle, tab)) = self.find_tab(id, cx) {
+            if self.holds_welcome(id, cx) {
+                return false;
+            }
             handle
                 .update(cx, |this, window, cx| this.close_tab(tab, window, cx))
                 .ok();
         }
+        true
+    }
+
+    /// Whether the tab extensions call `id` is a first run's welcome page,
+    /// which none of them may change.
+    fn holds_welcome(&self, id: i64, cx: &App) -> bool {
+        self.find_tab(id, cx)
+            .is_some_and(|(handle, tab)| handle.read(cx).is_ok_and(|this| this.holds_welcome(tab)))
     }
 
     fn update_tab(
@@ -1543,6 +1690,11 @@ impl Hub {
         let (handle, tab) = self
             .find_tab(id, cx)
             .ok_or_else(|| format!("No tab with id: {id}."))?;
+        // A first run's welcome page stays as it is, and says so.
+        let changes = url.is_some() || properties["pinned"].is_boolean();
+        if changes && self.holds_welcome(id, cx) {
+            return Err(windows::NOT_YET.into());
+        }
         let active = properties["active"].as_bool() == Some(true);
         let pinned = properties["pinned"].as_bool();
         let muted = properties["muted"].as_bool();
@@ -2007,7 +2159,7 @@ impl Hub {
     /// Fetches extensions from the Web Store by id and adds them, with no
     /// offer to accept: the user already picked them, when moving in from
     /// another browser. Those here already are left out. Says how many were
-    /// fetched, and a sentence for each that could not be.
+    /// added, once they are, and a sentence for each that could not be.
     fn import_from_store(
         &mut self,
         ids: Vec<String>,
@@ -2018,7 +2170,7 @@ impl Hub {
             .filter(|id| !self.has(id) && !extensions::is_installed(id))
             .collect();
         cx.spawn(async move |this, cx| {
-            let (items, failed) = cx
+            let (items, mut failed) = cx
                 .background_executor()
                 .spawn(async move {
                     let (mut items, mut failed) = (Vec::new(), Vec::new());
@@ -2033,9 +2185,15 @@ impl Hub {
                     (items, failed)
                 })
                 .await;
-            let count = items.len();
-            if count > 0 {
-                this.update(cx, |this, cx| this.install(items, cx)).ok();
+            // Counted once they are in: one that fails to load is no more
+            // there than one that never came.
+            let mut count = 0;
+            if !items.is_empty() {
+                if let Ok(installing) = this.update(cx, |this, cx| this.install(items, false, cx)) {
+                    let (added, mut not_added) = installing.await;
+                    count = added;
+                    failed.append(&mut not_added);
+                }
             }
             (count, failed)
         })
@@ -2108,15 +2266,22 @@ impl Hub {
 
     fn accept_offer(&mut self, cx: &mut Context<Self>) {
         match self.offer.take() {
-            Some(Offer::Ready { items, .. }) => self.install(items, cx),
+            Some(Offer::Ready { items, .. }) => self.install(items, true, cx).detach(),
             Some(Offer::Update { item, .. }) => self.apply_update(item, cx),
             _ => {}
         }
         cx.notify();
     }
 
-    /// Puts accepted extensions in place and into the running browser.
-    fn install(&mut self, items: Vec<Staged>, cx: &mut Context<Self>) {
+    /// Puts accepted extensions in place and into the running browser. The
+    /// task ends once they all have, with how many did and why the others
+    /// did not.
+    fn install(
+        &mut self,
+        items: Vec<Staged>,
+        offer_failures: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<(usize, Vec<String>)> {
         // Whatever these replace goes away quietly: loading over an extension
         // reloads it, where uninstalling first could cost it its data.
         self.disabled
@@ -2128,11 +2293,13 @@ impl Hub {
         );
         let (main, key) = (self.is_main(), self.key.clone());
         cx.spawn(async move |this, cx| {
+            let (mut added, mut failed) = (0, Vec::new());
             // One at a time: an extension starts running as it loads, and
             // needs its host page right away, however long the others take.
             for item in items {
                 let key = key.clone();
                 let folder = extensions::folder_key(&item.target);
+                let name = item.info.name.clone();
                 let result = cx
                     .background_executor()
                     .spawn(async move {
@@ -2159,13 +2326,23 @@ impl Hub {
                         let id = id.or_else(|| launched_id(&info.dir, cx));
                         (id, this.as_here(info))
                     });
+                    match &result {
+                        Ok(_) => added += 1,
+                        Err(error) => failed.push(format!(
+                            "{name} couldn't be added: {}.",
+                            error.trim_end_matches('.')
+                        )),
+                    }
                     match result {
                         Ok((None, info)) => {
                             this.ask_restart(info.name.clone(), cx);
                             this.disabled.push(Disabled { id: None, info });
                         }
                         Ok((Some(id), info)) => {
-                            this.toast(format!("Added {}", info.name), cx);
+                            // Said by whoever asked, as failures are.
+                            if offer_failures {
+                                this.toast(format!("Added {}", info.name), cx);
+                            }
                             // Beside the address straight away, while
                             // there is room there: else among the bubbles.
                             let key = extensions::folder_key(&info.dir);
@@ -2183,7 +2360,10 @@ impl Hub {
                             if this.store_request.as_deref() == Some(folder.as_str()) {
                                 this.toast(format!("Could not add that: {error}"), cx);
                             }
-                            this.offer = Some(Offer::Failed(error));
+                            // Said by whoever asked, when they hear back.
+                            if offer_failures {
+                                this.offer = Some(Offer::Failed(error));
+                            }
                         }
                     }
                     this.send_manage_state(cx);
@@ -2191,8 +2371,8 @@ impl Hub {
                 })
                 .ok();
             }
+            (added, failed)
         })
-        .detach();
     }
 
     /// Uninstalls an extension, on or off.
@@ -2646,6 +2826,11 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
+        // A first run is only its welcome page, with no tabs to switch with:
+        // a tab put in front of it, as extensions open theirs when the import
+        // adds them, would leave no way back. It waits behind instead, there
+        // with the rest once the browser comes in.
+        let background = background || self.is_onboarding();
         let id = self.add_tab(url.clone(), String::new(), "world", false);
         // In the extension's profile, whatever the space: that is the only one
         // it can tell the tab's id in, and the call waits for it.
@@ -2653,19 +2838,18 @@ impl BrowserWindow {
             tab.profile = profile.clone();
         }
         if background {
-            if !self.profile_ready_for(id, window, cx) {
-                return id;
-            }
-            let page = self.create_webview(id, &url, profile.as_deref(), window, cx);
-            page.read(cx).set_hidden(true);
-            if let Some(tab) = self.tab_mut(id) {
-                tab.webview = Some(page);
-            }
-            cx.notify();
+            self.load_hidden_when_ready(id, window, cx);
         } else {
             self.activate(id, window, cx);
         }
         id
+    }
+
+    /// Whether `id` is the tab a first run shows, its welcome page: with no
+    /// tabs or commands to get back to it, nothing but the page itself may
+    /// put anything else there.
+    pub(super) fn holds_welcome(&self, id: u64) -> bool {
+        self.is_onboarding() && self.active == Some(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2679,6 +2863,8 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Nor taken somewhere else: see `open_extension_tab`.
+        let url = url.filter(|_| !self.holds_welcome(id));
         if let Some(page) = self.tab_mut(id).and_then(|tab| tab.webview.clone()) {
             if let Some(url) = &url {
                 page.read(cx).load_url(url);
@@ -2687,6 +2873,8 @@ impl BrowserWindow {
                 page.read(cx).set_audio_muted(muted);
             }
         }
+        // Nor pinned, which would keep it past the first run.
+        let pinned = pinned.filter(|_| !self.holds_welcome(id));
         let is_pinned = self
             .all_tabs()
             .find(|tab| tab.id == id)
@@ -2694,7 +2882,8 @@ impl BrowserWindow {
         if pinned.is_some() && pinned != is_pinned {
             self.toggle_pin(id, cx);
         }
-        if active {
+        // Not over a first run's welcome page: see `open_extension_tab`.
+        if active && !self.is_onboarding() {
             self.activate(id, window, cx);
         }
     }

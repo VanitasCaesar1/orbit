@@ -147,6 +147,9 @@ pub(crate) struct PageState {
     /// Where the main frame is headed, which the tab's address only says
     /// once it has arrived.
     navigating: RefCell<String>,
+    /// Where the main frame may go while it is held in place: see
+    /// [`crate::Webview::hold_in_place`].
+    held_to: RefCell<Option<String>>,
     /// The password manager's offer to save a sign-in made here.
     pub(crate) passwords: super::passwords::PasswordState,
 }
@@ -171,6 +174,7 @@ impl PageState {
             answers_requests,
             save_as: RefCell::new(None),
             navigating: RefCell::new(String::new()),
+            held_to: RefCell::new(None),
             passwords: Default::default(),
         })
     }
@@ -189,6 +193,27 @@ impl PageState {
 
     pub(crate) fn clear_find_result(&self) {
         self.find.set(FindResult::default());
+    }
+
+    /// See [`crate::Webview::hold_in_place`].
+    pub(crate) fn hold_to(&self, prefix: Option<String>) {
+        *self.held_to.borrow_mut() = prefix;
+    }
+
+    /// Whether the main frame may go to `url` as it is held: only to the
+    /// page it is held to, give or take a fragment, and not to the one showing,
+    /// which is a reload, unless what shows is broken: a failed load or a
+    /// crash is tried again. Going back or forward goes elsewhere, so is
+    /// held back too, whoever asks: the page's menu, an extension, Chromium.
+    fn may_go_to(&self, url: &str) -> bool {
+        let held = self.held_to.borrow().clone();
+        let showing = self.shared.url();
+        let may = may_go(held.as_deref(), &showing, self.shared.is_broken(), url);
+        if may && held.is_some() && showing == url {
+            // Tried again; it says if it fails again.
+            self.shared.set_broken(false);
+        }
+        may
     }
 
     /// Sends the next download of `url` to `path`.
@@ -376,6 +401,10 @@ wrap_request_handler! {
                 return 0;
             };
             if frame.as_ref().is_some_and(|frame| frame.is_main() != 0) {
+                if !self.page.may_go_to(&url) {
+                    log::debug!("held in place: not going to {url}");
+                    return 1;
+                }
                 self.page.navigating.replace(url.clone());
             }
             if crate::is_browser_url(&url) {
@@ -540,6 +569,7 @@ wrap_request_handler! {
             _error_string: Option<&CefString>,
         ) {
             log::warn!("a page's process ended: {status:?}");
+            self.page.shared.set_broken(true);
             self.page.withdraw(|answer| {
                 matches!(answer, Answer::Unresponsive(_) | Answer::Dialog(_))
             });
@@ -1021,9 +1051,58 @@ fn app_name() -> String {
         .unwrap_or_else(|| "Browser".to_string())
 }
 
+/// [`PageState::may_go_to`], as a rule: a page held to `held` may go to
+/// `url` from `showing` only if `url` is that page, give or take a fragment,
+/// and is not `showing` again unless what shows is `broken`.
+fn may_go(held: Option<&str>, showing: &str, broken: bool, url: &str) -> bool {
+    let Some(held) = held else {
+        return true;
+    };
+    // That page, its fragment aside: not another file or query.
+    let page = url.split('#').next().unwrap_or_default();
+    page == held && (url != showing || broken)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WELCOME: &str = "chrome-extension://core/orbit_bridge/welcome.html";
+
+    #[test]
+    fn a_page_not_held_goes_anywhere() {
+        assert!(may_go(None, WELCOME, false, WELCOME));
+        assert!(may_go(None, WELCOME, false, "https://example.com/"));
+    }
+
+    #[test]
+    fn a_held_page_loads_from_the_empty_page_before_it() {
+        assert!(may_go(Some(WELCOME), "data:text/html,", false, WELCOME));
+        assert!(may_go(
+            Some(WELCOME),
+            "data:text/html,",
+            false,
+            &format!("{WELCOME}#import")
+        ));
+    }
+
+    #[test]
+    fn a_held_page_goes_nowhere_else() {
+        let held = Some(WELCOME);
+        // Back to the empty page, another site, another file, another query.
+        assert!(!may_go(held, WELCOME, false, "data:text/html,"));
+        assert!(!may_go(held, WELCOME, false, "https://example.com/"));
+        assert!(!may_go(held, WELCOME, false, &format!("{WELCOME}.missing")));
+        assert!(!may_go(held, WELCOME, false, &format!("{WELCOME}?x=1")));
+    }
+
+    #[test]
+    fn a_held_page_reloads_only_when_broken() {
+        let held = Some(WELCOME);
+        assert!(!may_go(held, WELCOME, false, WELCOME));
+        // Crashed, or its load failed: tried again.
+        assert!(may_go(held, WELCOME, true, WELCOME));
+    }
 
     #[test]
     fn a_click_with_modifiers_says_where_it_wants_to_go() {

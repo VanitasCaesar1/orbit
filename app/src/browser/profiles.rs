@@ -163,6 +163,56 @@ impl BrowserWindow {
         false
     }
 
+    /// Loads a tab out of sight, as `profile_ready_for` would show it: now,
+    /// or once its profile has loaded. Nothing comes to the front, then or
+    /// later, and a tab waiting to show is left to.
+    pub(super) fn load_hidden_when_ready(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.all_tabs().find(|tab| tab.id == id);
+        let Some(tab) = tab.filter(|tab| tab.webview.is_none()) else {
+            return;
+        };
+        // Its extensions start with it.
+        self.start_extensions_for(tab.profile.as_deref(), cx);
+        let path = tab.profile.as_deref().and_then(folder);
+        let Some(path) = path.filter(|path| !gpui_cef::profile_ready(path)) else {
+            self.load_tab(id, true, window, cx);
+            cx.notify();
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let mut waited = Duration::ZERO;
+            while !gpui_cef::profile_ready(&path) {
+                if waited >= PROFILE_TIMEOUT {
+                    // Left unloaded: it loads when it is picked.
+                    return;
+                }
+                cx.background_executor().timer(PROFILE_POLL).await;
+                waited += PROFILE_POLL;
+            }
+            this.update_in(cx, |this, window, cx| {
+                // Still as it was: moved to another profile meanwhile, or
+                // put to sleep, it loads when it is picked.
+                let tab = this.all_tabs().find(|tab| tab.id == id);
+                let same = tab.is_some_and(|tab| {
+                    tab.webview.is_none()
+                        && tab.resume_url.is_none()
+                        && tab.profile.as_deref().and_then(folder).as_ref() == Some(&path)
+                });
+                if same {
+                    this.load_tab(id, true, window, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Puts a tab in a space's profile. Its page cannot come along: it
     /// unloads, to load again in the new profile, from the address it had.
     /// Says whether a page was lost.

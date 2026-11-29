@@ -612,6 +612,9 @@ impl BrowserWindow {
             webview.read(cx).set_hidden(true);
         }
         cx.notify();
+        if self.holds_welcome(tab_id) {
+            self.welcome_crashed(tab_id, cx);
+        }
     }
 
     /// Takes a tab out of its crashed state, on its way to loading something.
@@ -633,7 +636,7 @@ impl BrowserWindow {
         }
     }
 
-    fn reload_crashed(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn reload_crashed(&mut self, id: u64, cx: &mut Context<Self>) {
         self.clear_crash(id, cx);
         let page = self.tab_mut(id).and_then(|tab| tab.webview.clone());
         if let Some(webview) = page {

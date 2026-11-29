@@ -11,7 +11,10 @@
 //! Bookmarks become pinned tabs, which have no webview until they are opened,
 //! so a few thousand of them cost only their rows.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use gpui::{Context, Task};
 use serde_json::{json, Value};
@@ -36,6 +39,9 @@ struct Added {
     tabs: Vec<u64>,
     folders: Vec<(u64, u64)>,
 }
+
+/// Whether an import from another browser is under way: see `run_import`.
+static IMPORTING: AtomicBool = AtomicBool::new(false);
 
 impl Space {
     fn existing(&self) -> ExistingSpace {
@@ -250,6 +256,25 @@ impl BrowserWindow {
         if let Some(why) = self.refuses_import() {
             return Task::ready(Err(why.into()));
         }
+        // One at a time, whichever page asked: a second, started from a
+        // welcome page opened again, would plan against a sidebar the first
+        // is still adding to.
+        if IMPORTING.swap(true, Ordering::SeqCst) {
+            return Task::ready(Err("An import is already under way.".into()));
+        }
+        let task = self.import_chosen(choice, cx);
+        cx.spawn(async move |_, _| {
+            let result = task.await;
+            IMPORTING.store(false, Ordering::SeqCst);
+            result
+        })
+    }
+
+    fn import_chosen(
+        &mut self,
+        choice: Choice,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Value, String>> {
         cx.spawn(async move |this, cx| {
             let wants_extensions = choice.extensions;
             let read = cx
@@ -293,6 +318,7 @@ impl BrowserWindow {
                 .map_err(|_| "The window closed.".to_string())??;
 
             if !history_sources.is_empty() {
+                cx.update(|cx| super::pages::post_import_step("import", "Bringing over your history…", cx));
                 let outcome = cx
                     .background_executor()
                     .spawn(async move { history::import(&history_sources) })
@@ -309,6 +335,8 @@ impl BrowserWindow {
 
             if wants_extensions && !read.extensions.is_empty() {
                 let ids = read.extensions.clone();
+                // Not counted: those already here are left out further on.
+                cx.update(|cx| super::pages::post_import_step("import", "Adding your extensions…", cx));
                 match cx.update(|cx| super::extensions::import_from_store(ids, cx)) {
                     Some(task) => {
                         let (count, failed) = task.await;
@@ -363,6 +391,7 @@ impl BrowserWindow {
 
             let pages = export.history;
             if !pages.is_empty() {
+                cx.update(|cx| super::pages::post_import_step("safari", "Bringing over your history…", cx));
                 let imported = cx
                     .background_executor()
                     .spawn(async move { history::import_visited(&profile, &pages) })

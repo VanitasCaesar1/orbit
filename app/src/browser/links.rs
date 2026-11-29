@@ -425,7 +425,9 @@ impl BrowserWindow {
         }
         // A profile's first window is its first run, and opens nothing yet.
         let fresh = matches!(start.opening, Opening::Home | Opening::Saved(_));
-        if !private && fresh && self.begin_onboarding(window, cx) {
+        // Never an agent's: it is the person's first run, not the agent's.
+        let agent = self.is_agent();
+        if !private && !agent && fresh && self.begin_onboarding(window, cx) {
             return;
         }
         let source = start.source;
@@ -683,6 +685,7 @@ impl BrowserWindow {
                 return;
             }
         }
+        let disposition = self.while_onboarding(disposition);
         // A scripted popup that came this way has no size to keep, so it
         // takes a tab as before.
         match place(disposition, window.is_fullscreen() || self.is_agent()) {
@@ -700,6 +703,16 @@ impl BrowserWindow {
                 let source = self.source(tab_id, profile);
                 self.open_window_for(Opening::Urls(vec![url.to_string()]), source, None, cx)
             }
+        }
+    }
+
+    /// Where a page's new tab, popup or window goes during a first run: in
+    /// a tab behind the welcome page, as extensions' do, since nothing put
+    /// in front of it or in a window of its own could be got back from.
+    fn while_onboarding(&self, disposition: Disposition) -> Disposition {
+        match self.is_onboarding() {
+            true => Disposition::BackgroundTab,
+            false => disposition,
         }
     }
 
@@ -728,6 +741,7 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let disposition = self.while_onboarding(disposition);
         match place(disposition, window.is_fullscreen() || self.is_agent()) {
             Place::LittlePopup => self.open_popup_window(popup, profile, window, cx),
             Place::Peek => self.open_peek(Some(popup), url, profile, window, cx),
@@ -763,7 +777,13 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A first run's welcome page, closed by the page itself or from
+        // outside: the run can't go on without it, so it comes back.
+        let welcome = self.holds_welcome(tab_id);
         self.close_tab(tab_id, window, cx);
+        if welcome && self.is_onboarding() {
+            self.welcome_again(window, cx);
+        }
     }
 }
 

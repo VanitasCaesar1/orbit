@@ -1568,17 +1568,6 @@ impl BrowserWindow {
         }
     }
 
-    fn create_webview(
-        &self,
-        tab_id: u64,
-        url: &str,
-        profile: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<Webview> {
-        self.build_webview(tab_id, url, profile, false, window, cx)
-    }
-
     fn build_webview(
         &self,
         tab_id: u64,

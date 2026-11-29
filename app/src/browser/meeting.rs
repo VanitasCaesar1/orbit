@@ -227,6 +227,11 @@ impl BrowserWindow {
     /// Picks the call to pop out, if any, and opens, fills or closes the
     /// call window to match. Runs on every render of the browser window.
     pub(super) fn sync_call_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Nothing floats over a first run: a call in a tab behind it pops
+        // out once the browser is open.
+        if self.is_onboarding() {
+            return;
+        }
         let wanted = self.background_call(cx);
         let shown_id = self.calls.shown.as_ref().map(|(id, _)| *id);
         if wanted.as_ref().map(|(id, _)| *id) == shown_id {

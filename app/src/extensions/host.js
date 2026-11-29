@@ -27,6 +27,10 @@ channel.onmessage = ({ data }) => {
   }
 };
 
+// A call the browser keeps for later, as a popup asked for during a first
+// run: the extension waits longer for it.
+window.__orbitHold = (id) => channel.postMessage({ kind: 'hold', id });
+
 window.__orbitReply = (id, value, error) => {
   seen.delete(id);
   channel.postMessage({ kind: 'reply', id, value, error });

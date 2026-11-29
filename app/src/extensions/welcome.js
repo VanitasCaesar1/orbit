@@ -73,6 +73,9 @@ addEventListener('keydown', (event) => {
   main?.click();
 });
 defaultButton.onclick = () => orbit.send('default-browser');
+// No page menu: its Back would leave for the empty page this one loaded
+// over, and its Reload start the steps over, with nothing to get back by.
+addEventListener('contextmenu', (event) => event.preventDefault());
 
 // Usage counts: the answer goes to the browser, which sends nothing until
 // it has one.
@@ -98,6 +101,12 @@ $('finish').onclick = () => {
   $('finish').disabled = true;
   document.body.classList.add('leaving');
   setTimeout(() => orbit.send('finish', { ads: blockAds }), FAREWELL);
+  // The browser closes this page when it hears. Still here a while later,
+  // it did not: the page comes back, to be pressed again.
+  setTimeout(() => {
+    document.body.classList.remove('leaving');
+    $('finish').disabled = false;
+  }, FAREWELL + 5000);
 };
 
 // An address to read, not a link: there is nowhere to follow one to yet.
@@ -146,13 +155,16 @@ const isIcon = (icon) => typeof icon === 'string' && icon.startsWith('data:image
 // Picking a browser takes all of it: every profile, and everything each has
 // that can come. What is not wanted is quicker to clear out afterwards than
 // to choose among here. Nothing is picked to begin with.
+// An import under way: nothing to press until it says how it went.
+let importing = false;
+
 const pick = (key) => {
   picked = key;
   const browser = browsers().find((one) => one.key === key);
   drawTiles();
   // Safari cannot be read where it is: its import is a step of its own.
   $('import-run').textContent = browser.guided ? 'Continue' : `Import from ${browser.name}`;
-  $('import-run').disabled = false;
+  $('import-run').disabled = importing;
 };
 
 const showSources = (found) => {
@@ -269,6 +281,16 @@ $('import-run').onclick = () => {
     viaSafari = true;
     return goTo('safari');
   }
+  // Once: a second press before the browser answers would start another,
+  // nor is another browser to be picked meanwhile.
+  importing = true;
+  $('import-run').disabled = true;
+  for (const control of document.querySelectorAll('#sources button')) control.disabled = true;
+  // From the press, not from the browser's answer: should that never come,
+  // the way on comes back all the same.
+  slow ??= setTimeout(() => {
+    $('import-continue').hidden = false;
+  }, PATIENCE);
   orbit.send('import-run', { sources: chosen(), bookmarks: true, history: true, extensions: true });
 };
 
@@ -283,7 +305,7 @@ const showSafari = (state) => {
   const busy = Boolean(state.running);
   $('safari-zone').disabled = busy;
   $('safari-choose').disabled = busy;
-  if (busy) return say('Bringing it over…');
+  if (busy) return say(state.step ?? 'Bringing it over…');
   if (state.error) return say(`That didn't work: ${state.error}`);
   if (!state.done) return say('');
   const done = state.done;
@@ -308,19 +330,41 @@ const status = (text) => {
   $('import-status').textContent = text ?? '';
 };
 
+// How long an import runs before the way on comes back: it goes on behind,
+// and says how it went if the step is still showing.
+const PATIENCE = 20000;
+let slow = null;
+
 const showImport = (state) => {
   if (state.sources) return showSources(state.sources);
   if (state.running) {
-    status('Bringing it over…');
+    status(state.step ?? 'Bringing it over…');
     closeOthers();
     for (const control of document.querySelectorAll('#sources button')) control.disabled = true;
     $('import-run').disabled = true;
     $('import-skip').hidden = true;
     return;
   }
+  clearTimeout(slow);
+  slow = null;
+  // Gone on past the step while it ran: said at the end instead, where it
+  // will be seen.
+  const late = at?.dataset.step !== 'import' && importing;
+  if (late && (state.error || state.done?.warnings?.length)) {
+    const why = state.error ?? state.done.warnings[0];
+    $('import-late').textContent = `The import didn't all come over: ${why}`;
+    $('import-late').hidden = false;
+  }
   if (state.error) {
+    // Another page's import, as from a second Settings tab, is not this
+    // page's to undo.
+    const mine = importing;
+    importing = false;
     status(`That didn't work: ${state.error}`);
+    // Any browser again, not only the one that failed.
+    drawTiles();
     $('import-run').disabled = false;
+    if (mine) $('import-continue').hidden = true;
     $('import-skip').hidden = false;
     return;
   }

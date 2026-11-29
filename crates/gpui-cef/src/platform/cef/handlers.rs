@@ -659,7 +659,7 @@ wrap_load_handler! {
         fn on_load_error(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut cef::Frame>,
+            frame: Option<&mut cef::Frame>,
             error_code: Errorcode,
             error_text: Option<&CefString>,
             failed_url: Option<&CefString>,
@@ -667,6 +667,9 @@ wrap_load_handler! {
             // ERR_ABORTED just means another navigation replaced this one.
             if error_code == Errorcode::from(cef::sys::cef_errorcode_t::ERR_ABORTED) {
                 return;
+            }
+            if frame.is_some_and(|frame| frame.is_main() != 0) {
+                self.state.shared.set_broken(true);
             }
             // The address is what someone browsed, so only at debug level:
             // the log at info is what testers send us.

@@ -299,6 +299,12 @@ impl BrowserWindow {
         main_frame: bool,
         cx: &mut Context<Self>,
     ) {
+        // Nothing hands off to another app during a first run: only a tab
+        // behind the welcome page could ask, which nobody is looking at.
+        if self.is_onboarding() {
+            log::debug!("not opening another app during a first run");
+            return;
+        }
         let page_url = self
             .all_tabs()
             .find(|tab| tab.id == tab_id)

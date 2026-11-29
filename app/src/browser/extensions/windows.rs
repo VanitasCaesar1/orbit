@@ -18,6 +18,15 @@ use crate::{
     style::*,
 };
 
+/// What an extension is told when it asks for something a first run has no
+/// room for: a window, popup or panel over the welcome page.
+pub(super) const NOT_YET: &str = "The browser isn't open yet";
+
+/// Whether `windows.create` asks for a window of its own: see `create_window`.
+pub(super) fn is_popup(data: &Value) -> bool {
+    matches!(data["type"].as_str(), Some("popup" | "panel"))
+}
+
 const PANEL_WIDTH: f32 = 360.;
 const PANEL_HEADER_HEIGHT: f32 = 30.;
 const WINDOW_DEFAULT_WIDTH: f32 = 480.;
@@ -211,7 +220,7 @@ impl Hub {
             Value::Array(urls) => urls.first().cloned().unwrap_or(Value::Null),
             url => url.clone(),
         };
-        if !matches!(data["type"].as_str(), Some("popup" | "panel")) {
+        if !is_popup(data) {
             return self.create_window_as_tab(extension, &url, cx);
         }
         let url = match url.as_str() {
@@ -242,6 +251,11 @@ impl Hub {
         auth: Option<AuthFlow>,
         cx: &mut Context<Self>,
     ) -> Result<i64, String> {
+        // No window goes over a first run, so no sign-in either: turned
+        // down, for the extension to ask again once the browser is open.
+        if crate::browser::onboarding_under_way() {
+            return Err(NOT_YET.into());
+        }
         let id = super::next_window_id();
         let hub = cx.weak_entity();
         let owner = extension.to_string();
@@ -304,7 +318,7 @@ impl Hub {
             window
                 .handle
                 .update(cx, |_, window, _| {
-                    if focus {
+                    if focus && !crate::browser::onboarding_under_way() {
                         window.activate_window();
                     }
                     if let Some(resize) = resize {
@@ -313,7 +327,9 @@ impl Hub {
                 })
                 .ok();
         } else if let Some((_, handle)) = self.windows.iter().find(|(window, _)| *window == id) {
-            if focus {
+            // During a first run no other window comes in front of it.
+            let first_run = handle.read(cx).is_ok_and(|this| this.is_onboarding());
+            if focus && (first_run || !crate::browser::onboarding_under_way()) {
                 handle
                     .update(cx, |_, window, _| window.activate_window())
                     .ok();
@@ -604,6 +620,10 @@ impl Hub {
             .copied()
             .or_else(|| self.focused_window(cx))
             .ok_or("No window")?;
+        // Whichever window it names: none beside a first run's welcome page.
+        if handle.read(cx).is_ok_and(|this| this.is_onboarding()) {
+            return Err(NOT_YET.into());
+        }
         let url = format!("chrome-extension://{extension}/{page}");
         if let Some(panel) = self.panels.get(&window_id) {
             if panel.extension == extension && panel.page.read(cx).url() == url {
@@ -796,6 +816,10 @@ impl BrowserWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // A first run is its welcome page alone.
+        if self.is_onboarding() {
+            return None;
+        }
         let hub_entity = self.space_hub(cx)?;
         let hub = hub_entity.read(cx);
         let handle = window.window_handle().downcast::<BrowserWindow>()?;

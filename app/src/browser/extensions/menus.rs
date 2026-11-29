@@ -122,6 +122,11 @@ impl Hub {
 
     /// The user pressed a shortcut, which counts as pressing the extension.
     fn run_command(&mut self, extension: &str, command: &Command, cx: &mut Context<Self>) {
+        // A first run's welcome page is no page of the browser's yet: its
+        // shortcuts, like its own, wait until it is done.
+        if self.first_run_in_front(cx) {
+            return;
+        }
         if command.opens_action() {
             let anchor = self.default_anchor(cx);
             self.press(extension, anchor, cx);

@@ -91,6 +91,14 @@
     if (!call) return;
     if (data.kind === 'ack') {
       clearInterval(call.resend);
+    } else if (data.kind === 'hold') {
+      // Kept for after a first run, which can take the user a while, though
+      // not for ever: awake meanwhile, as a patient call is. Held, it has
+      // arrived, so no more sending it either.
+      clearInterval(call.resend);
+      clearTimeout(call.timeout);
+      call.timeout = setTimeout(call.expire, HELD);
+      call.awake ??= setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000);
     } else if (data.kind === 'reply') {
       pending.delete(data.id);
       clearInterval(call.resend);
@@ -102,23 +110,36 @@
 
   // A patient call waits on the user, who may take a while, and whose answer
   // would otherwise find the service worker asleep.
-  const call = (method, args, { patient = false } = {}) =>
+  const call = (method, args, { patient = false, limit = 30000 } = {}) =>
     new Promise((resolve, reject) => {
       const id = `${prefix}:${++nextCall}`;
       const message = { kind: 'call', id, method, args };
-      const resend = setInterval(() => channel.postMessage(message), 200);
-      const timeout = patient
-        ? null
-        : setTimeout(() => {
-            pending.delete(id);
-            clearInterval(resend);
-            reject(new Error(`The browser did not answer ${method}`));
-          }, 30000);
-      const awake = patient
+      const entry = { resolve, reject };
+      entry.resend = setInterval(() => channel.postMessage(message), 200);
+      entry.expire = () => {
+        pending.delete(id);
+        clearInterval(entry.resend);
+        clearInterval(entry.awake);
+        reject(new Error(`The browser did not answer ${method}`));
+      };
+      entry.timeout = patient ? null : setTimeout(entry.expire, limit);
+      entry.awake = patient
         ? setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000)
         : null;
-      pending.set(id, { resolve, reject, resend, timeout, awake });
+      pending.set(id, entry);
       channel.postMessage(message);
+    });
+
+  // How long a call the browser holds may wait: see `kind: 'hold'`.
+  const HELD = 30 * 60000;
+  // What the browser says to something a first run has no room for.
+  const NOT_YET = "The browser isn't open yet";
+  // Whether a tab may be reloaded, taken back or forward, or unloaded: not a
+  // first run's welcome page. Quick, and if the browser cannot say, as when
+  // this extension's host page is down, it goes ahead as it always has.
+  const mayChange = (id) =>
+    call('tabs.mayChange', [id], { limit: 2000 }).catch((error) => {
+      if (error.message === NOT_YET) throw error;
     });
 
   const failWith = (callback) => (error) => {
@@ -286,13 +307,51 @@
     });
     const nativeReload = tabs.reload.bind(tabs);
     api(tabs, 'reload', async (...args) => {
-      const id = typeof args[0] === 'number' ? args.shift() : await activeId();
+      const given = typeof args[0] === 'number' || args[0] == null ? args.shift() : null;
+      const id = given ?? (await activeId().catch(() => null));
+      // No tab Orbit knows showing, as with a popup in front: Chromium's
+      // own, which no first run has.
+      if (id == null) return nativeReload(...args);
+      // Asked first: a first run's welcome page reloaded would start over.
+      await mayChange(id);
       return nativeReload(id, ...args);
     });
+    // As are the ways back, forward and out of memory, which would leave
+    // that page for the blank one before it, or none.
+    for (const name of ['goBack', 'goForward', 'discard']) {
+      if (typeof tabs[name] !== 'function') continue;
+      const native = tabs[name].bind(tabs);
+      api(tabs, name, async (...args) => {
+        const given = typeof args[0] === 'number' || args[0] == null ? args.shift() : null;
+        // Discard with no tab is Chromium's to choose, the least needed,
+        // which is never the tab showing: so never a first run's welcome
+        // page, whatever is behind it.
+        if (given == null && name === 'discard') return native(...args);
+        const id = given ?? (await activeId().catch(() => null));
+        if (id == null) return native(...args);
+        await mayChange(id);
+        return native(id, ...args);
+      });
+    }
     event(tabs, 'onActivated', 'tabs.onActivated');
     event(tabs, 'onCreated', 'tabs.onCreated');
     event(tabs, 'onRemoved', 'tabs.onRemoved');
     event(tabs, 'onUpdated', 'tabs.onUpdated');
+  }
+
+  // Orbit's own extension, whose id its key fixes: it is the browser's
+  // pages, the welcome page among them, so no other extension turns it off.
+  const ORBIT = 'eaeakgfkglejjkogeeofpjipolgpfmgo';
+  const { management } = chrome;
+  if (management) {
+    for (const name of ['setEnabled', 'uninstall']) {
+      if (typeof management[name] !== 'function') continue;
+      const native = management[name].bind(management);
+      api(management, name, async (id, ...args) => {
+        if (id === ORBIT) throw new Error("Orbit's own extension can't be changed");
+        return native(id, ...args);
+      });
+    }
   }
 
   if (windows) {

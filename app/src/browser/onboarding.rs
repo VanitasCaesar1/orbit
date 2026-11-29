@@ -3,7 +3,7 @@
 //! the browser comes in around where it was.
 
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -17,9 +17,19 @@ use crate::settings::{self, Settings};
 static UNDER_WAY: AtomicBool = AtomicBool::new(false);
 /// And whether one ever was, since the browser started.
 static CLAIMED: AtomicBool = AtomicBool::new(false);
+/// How many times a first run's welcome page has been brought back after a
+/// crash. A page that keeps crashing is left with its card, and Reload.
+static REVIVED: AtomicU32 = AtomicU32::new(0);
+const REVIVALS: u32 = 3;
+/// How long a crashed welcome page waits to load again: its process is
+/// Orbit's own extension's, whose host page is starting again too.
+const REVIVING: Duration = Duration::from_millis(600);
 /// How long a first run waits for its page. It comes from the browser's own
 /// extension, and a browser that cannot load that should still be a browser.
 const PATIENCE: Duration = Duration::from_secs(12);
+/// How long the window takes to grow into a browser's, a little over
+/// macOS's own animation for it.
+const GROWING: Duration = Duration::from_millis(400);
 /// What a first run's one tab shows until the welcome page can load: nothing,
 /// in the welcome page's own ground. The browser's extension, where that page
 /// is, only loads once there is a page of some kind.
@@ -59,6 +69,16 @@ impl BrowserWindow {
         // would otherwise lie over the page and take its clicks.
         self.show_sidebar = false;
         UNDER_WAY.store(true, Ordering::Relaxed);
+        // A first run's window gone some other way than its last step, as
+        // by Close Window, takes the first run with it: what holds back
+        // until it is done would otherwise hold back for good.
+        cx.on_release(|this, cx| {
+            if this.onboarding {
+                UNDER_WAY.store(false, Ordering::Relaxed);
+                cx.defer(super::extensions::drop_held);
+            }
+        })
+        .detach();
         crate::window_chrome::hold_size(window, Some((WINDOW.0 as f64, WINDOW.1 as f64)));
         self.open_tab(waiting_page(), window, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -93,11 +113,53 @@ impl BrowserWindow {
         // pointer to press the buttons before it.
         let step = crate::dev::var("ORBIT_DEV_WELCOME").ok();
         let step = step.filter(|step| step.bytes().all(|byte| byte.is_ascii_lowercase()));
-        let url = crate::extensions::page_url("welcome");
-        let url = url.map(|url| step.map_or(url.clone(), |step| format!("{url}#{step}")));
+        let base = crate::extensions::page_url("welcome");
+        let url = base
+            .clone()
+            .map(|url| step.map_or(url.clone(), |step| format!("{url}#{step}")));
         match (page, url) {
-            (Some(page), Some(url)) => page.read(cx).load_url(&url),
+            (Some(page), Some(url)) => {
+                // The welcome page is all there is: nothing takes it
+                // elsewhere, reloads it or goes back from it to the empty
+                // page before, until the run is done. See `let_go`.
+                page.read(cx).hold_in_place(base);
+                page.read(cx).load_url(&url);
+            }
             _ => self.open_own_page("welcome", window, cx),
+        }
+    }
+
+    /// The welcome page's process ended. It is all a first run has, with no
+    /// way to the crash card's Reload but the card, so it loads again by
+    /// itself, a few times at most.
+    pub(super) fn welcome_crashed(&mut self, id: u64, cx: &mut Context<Self>) {
+        if REVIVED.fetch_add(1, Ordering::Relaxed) >= REVIVALS {
+            log::warn!("the welcome page keeps crashing: leaving it to its card");
+            return;
+        }
+        log::warn!("the welcome page crashed: loading it again");
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REVIVING).await;
+            this.update(cx, |this, cx| {
+                if this.is_onboarding() {
+                    this.reload_crashed(id, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The welcome page again, in a tab of its own, for one that was closed
+    /// before its run was done. It starts over: its steps lived in it.
+    pub(super) fn welcome_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = crate::extensions::page_url("welcome") else {
+            return self.leave_onboarding(false, window, cx);
+        };
+        let id = self.add_tab(url.clone(), String::new(), "world", false);
+        self.activate(id, window, cx);
+        if let Some(page) = self.active_webview() {
+            page.read(cx).hold_in_place(Some(url));
         }
     }
 
@@ -144,8 +206,15 @@ impl BrowserWindow {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let (_, failed) = fetching.await;
+            let (added, failed) = fetching.await;
             if failed.is_empty() {
+                // Said here, the install itself being quiet when asked for.
+                if added > 0 {
+                    this.update(cx, |this, cx| {
+                        this.show_toast("Added uBlock Origin Lite", cx)
+                    })
+                    .ok();
+                }
                 return;
             }
             log::warn!("could not add the ad blocker: {failed:?}");
@@ -173,6 +242,7 @@ impl BrowserWindow {
         if done {
             mark_onboarded();
         }
+        self.let_go(cx);
         // The empty tab becomes the first tab anyone would have.
         match self.active_webview().filter(|_| self.is_waiting(cx)) {
             Some(page) => page.read(cx).load_url(&home_url()),
@@ -186,9 +256,22 @@ impl BrowserWindow {
     /// browser's size and can be resized again, the sidebar slides in with
     /// the traffic lights on it, and the page makes room.
     fn reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.let_go(cx);
         self.onboarding = false;
         self.show_sidebar = true;
         UNDER_WAY.store(false, Ordering::Relaxed);
+        // Once it has grown, so that popups are placed by the window it is
+        // now, and since the hubs reach back into it.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(GROWING).await;
+            // Closed meanwhile: nothing to place them by, so turned down.
+            let gone = this.upgrade().is_none();
+            cx.update(|cx| match gone {
+                true => super::extensions::drop_held(cx),
+                false => super::extensions::after_onboarding(cx),
+            });
+        })
+        .detach();
         crate::window_chrome::hold_size(window, None);
         crate::window_chrome::grow_to(window, BROWSER_WINDOW.0, BROWSER_WINDOW.1);
         self.dock_slide = Some(SidebarSlide {
@@ -196,6 +279,18 @@ impl BrowserWindow {
             from: 0.,
         });
         self.start_sidebar_slide(0., cx);
+    }
+}
+
+impl BrowserWindow {
+    /// Lets the pages of a first run go where they will again, the welcome
+    /// page among them, now that it is over.
+    fn let_go(&self, cx: &gpui::App) {
+        for tab in self.all_tabs() {
+            if let Some(page) = &tab.webview {
+                page.read(cx).hold_in_place(None);
+            }
+        }
     }
 }
 

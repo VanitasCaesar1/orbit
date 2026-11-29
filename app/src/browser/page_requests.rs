@@ -197,7 +197,10 @@ impl BrowserWindow {
             // Closing the tab was the user's own doing, so this one prompt may
             // come forward, or the tab would seem to refuse to close.
             let closing = this.page_ui.requests.closing.get(&tab_id) == Some(&Closing::Asked);
+            // Never over a first run's welcome page: the tab stays, asking,
+            // for once the browser is open.
             if closing
+                && !this.is_onboarding()
                 && this.active != Some(tab_id)
                 && webview.read(cx).page_requests().iter().any(is_leave_prompt)
             {

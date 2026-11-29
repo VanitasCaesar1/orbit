@@ -1377,6 +1377,14 @@ impl Webview {
         }
     }
 
+    /// Holds the page where it is: its main frame goes nowhere but to the
+    /// page `prefix` names (any fragment on it aside), and not to the one it
+    /// is on, so no reload, back or forward either, whoever asks, unless it
+    /// crashed or failed to load. `None` lets it go again.
+    pub fn hold_in_place(&self, prefix: Option<String>) {
+        self.page.hold_to(prefix);
+    }
+
     /// Downloads `url` to `path`, rather than into the downloads folder.
     pub fn download_to(&self, url: &str, path: &std::path::Path) {
         self.page.save_next_download(url, path);

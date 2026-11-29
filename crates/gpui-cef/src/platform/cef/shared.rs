@@ -116,6 +116,9 @@ pub(crate) struct Shared {
     url: RefCell<String>,
     /// Whether a page is loading, as reported by CEF's `LoadHandler`.
     is_loading: Cell<bool>,
+    /// Whether what shows is broken: its load failed, or its process ended.
+    /// Until it loads again, a page held in place may load it again.
+    broken: Cell<bool>,
     /// Whether history navigation is possible.
     can_go_back: Cell<bool>,
     can_go_forward: Cell<bool>,
@@ -219,6 +222,7 @@ impl Shared {
             title: RefCell::new(String::new()),
             url: RefCell::new(url),
             is_loading: Cell::new(false),
+            broken: Cell::new(false),
             can_go_back: Cell::new(false),
             can_go_forward: Cell::new(false),
             cursor: Cell::new(CursorStyle::Arrow),
@@ -1001,6 +1005,15 @@ impl Shared {
 
     pub(crate) fn url(&self) -> String {
         self.url.borrow().clone()
+    }
+
+    /// See `broken`.
+    pub(crate) fn set_broken(&self, broken: bool) {
+        self.broken.set(broken);
+    }
+
+    pub(crate) fn is_broken(&self) -> bool {
+        self.broken.get()
     }
 
     /// Has the pump repaint the application soon, for state kept outside

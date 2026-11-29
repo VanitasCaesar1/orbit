@@ -127,6 +127,17 @@ fn post(page: &str, mut state: Value, cx: &App) {
     eval_in_core(&format!("window.__orbitPage?.({state})"), cx);
 }
 
+/// Tells the welcome page what an import it started is doing now, so a long
+/// one reads as under way rather than stuck. `of` is the import: `import`
+/// from a browser on this Mac, or `safari` from Safari's file.
+pub(super) fn post_import_step(of: &str, step: &str, cx: &App) {
+    post(
+        "welcome",
+        json!({ of: { "running": true, "step": step } }),
+        cx,
+    );
+}
+
 /// Tells `orbit://downloads` the list as it is now.
 pub(crate) fn send_downloads_to_page(downloads: Value, cx: &App) {
     post("downloads", json!({ "downloads": downloads }), cx);
@@ -384,15 +395,35 @@ fn on_import_request(action: &str, request: &Value, cx: &mut App) {
         return;
     };
     let Ok(task) = handle.update(cx, |this, _, cx| this.run_import(choice, cx)) else {
+        // The page turned its button off: it hears why.
+        let error = "The window closed.";
+        post("welcome", json!({ "import": { "error": error } }), cx);
         return;
     };
     post("welcome", json!({ "import": { "running": true } }), cx);
     cx.spawn(async move |cx| {
-        let reply = match task.await {
+        let result = task.await;
+        // No welcome page left to say how it went, onboarding being done:
+        // what went wrong is said in the browser instead.
+        let trouble = match &result {
+            Ok(done) => done["warnings"][0].as_str().map(str::to_string),
+            Err(error) => Some(error.clone()),
+        };
+        let reply = match result {
             Ok(done) => json!({ "import": { "done": done } }),
             Err(error) => json!({ "import": { "error": error } }),
         };
-        cx.update(|cx| post("welcome", reply, cx));
+        cx.update(|cx| {
+            if let Some(why) = trouble.filter(|_| window_showing("welcome", cx).is_none()) {
+                let text = format!("The import didn't all come over: {why}");
+                if let Some(front) = front_window(cx) {
+                    front
+                        .update(cx, |this, _, cx| this.show_toast(text, cx))
+                        .ok();
+                }
+            }
+            post("welcome", reply, cx);
+        });
     })
     .detach();
 }

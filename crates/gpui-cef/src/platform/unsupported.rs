@@ -147,6 +147,8 @@ impl Webview {
         crate::MediaAccess::default()
     }
 
+    pub fn hold_in_place(&self, _prefix: Option<String>) {}
+
     /// Not supported on this backend.
     pub fn set_audio_muted(&self, _muted: bool) {}
 
