@@ -527,6 +527,17 @@ pub fn set_ground(window: &Window, color: Option<u32>) {
     /// `NSViewWidthSizable | NSViewHeightSizable`.
     const FILLS_ITS_PARENT: usize = 2 | 16;
 
+    /// Core Graphics' color type, as the layer's background takes it.
+    #[repr(C)]
+    struct CGColor {
+        _private: [u8; 0],
+    }
+    // SAFETY: matches how Objective-C encodes a `CGColorRef`.
+    unsafe impl objc2::RefEncode for CGColor {
+        const ENCODING_REF: objc2::Encoding =
+            objc2::Encoding::Pointer(&objc2::Encoding::Struct("CGColor", &[]));
+    }
+
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
     };
@@ -552,7 +563,9 @@ pub fn set_ground(window: &Window, color: Option<u32>) {
             blue: part(0),
             alpha: 1.0f64
         ];
-        let cg_color: *mut std::ffi::c_void = msg_send![ns_color, CGColor];
+        // Typed, not `c_void`: debug builds check a message's types against
+        // the method's, and a `^v` for a `CGColorRef` panics there.
+        let cg_color: *mut CGColor = msg_send![ns_color, CGColor];
         let bounds: NSRect = msg_send![view, bounds];
         let cover: *mut AnyObject = msg_send![objc2::class!(NSView), alloc];
         let cover: *mut AnyObject = msg_send![cover, initWithFrame: bounds];
