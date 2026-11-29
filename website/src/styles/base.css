@@ -183,8 +183,10 @@ footer a:hover { color: var(--fg); }
 @media (max-width: 620px) {
   :root { --gutter: 14px; --inset: 6px; }
   .site-header { height: 64px; }
-  .site-header nav { display: none; }
-  .site-header .button { margin-left: auto; }
+  /* Only GitHub stays, beside Download: the rest is in the footer. */
+  .site-header { gap: 18px; }
+  .site-header nav { gap: 18px; }
+  .site-header nav a:not(.github) { display: none; }
   .closing h2 { font-size: 40px; }
   footer { flex-wrap: wrap; gap: 10px 20px; }
 }

@@ -11,7 +11,7 @@ const here = Astro.url.pathname.replace(/\/$/, '') || '/';
   </a>
   <nav>
     {NAV.map(({ href, label }) => <a href={href} aria-current={href === here ? 'page' : undefined}>{label}</a>)}
-    {GITHUB && <a href={GITHUB}>GitHub</a>}
+    {GITHUB && <a class="github" href={GITHUB}>GitHub</a>}
   </nav>
   <a class="button small" href="/#download">Download</a>
 </header>
