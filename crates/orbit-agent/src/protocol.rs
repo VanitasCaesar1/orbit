@@ -147,9 +147,9 @@ pub mod code {
     pub const REFUSED: &str = "refused";
     /// Orbit tried and it didn't happen.
     pub const FAILED: &str = "failed";
-    /// The person is using the window. Ask again after they press Resume.
+    /// The person took the window over. Ask again after they hand it back.
     pub const PAUSED: &str = "paused";
-    /// The person pressed Stop or Esc.
+    /// The person closed the window, or turned agents off.
     pub const STOPPED: &str = "stopped";
     /// A ref from a page that has changed since. Take a new snapshot.
     pub const STALE_REF: &str = "stale_ref";

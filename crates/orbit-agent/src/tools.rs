@@ -84,12 +84,12 @@ fn element() -> Value {
 pub const INSTRUCTIONS: &str = "\
 Orbit is the person's web browser. These tools let you use it.
 
-- You work in a window of your own, which Orbit opens the first time you call `open`. The person can watch it: a strip at its top says what you are doing, and a cursor shows where you click. They can press Stop or Esc at any time; after that every call answers `stopped`.
-- If the person clicks, scrolls or types in your window, calls answer `paused` until they press Resume. Tell them what you were doing and wait; take a new snapshot when you go on.
+- You work in a window of your own, which Orbit opens the first time you call `open`. The person can watch it: a strip at its top says what you are doing, and a cursor shows where you click. If they close it, those calls answer `stopped` from then on.
+- If the person presses Take over (or Esc) in your window, calls that use it answer `paused` until they press Hand back. Tell them what you were doing and wait; take a new snapshot when you go on.
 - The loop: `snapshot` gives the page as a list of elements with refs such as e12. Act on a ref with `click`, `type`, `select`, `hover` or `scroll`, then take a new `snapshot` to see what changed. Refs from before a page changed answer `stale_ref`.
 - `read` gives a page's text, for reading rather than acting. `screenshot` shows how it looks.
 - You start in the Agents space, which is signed in nowhere. `spaces` lists the person's other spaces that you may use; `switch_space` moves your window into one, signed in as the person is there. A space marked `ask` asks the person first.
-- `take_over` asks to use one of the person's own windows. Only use it when they want you to. Call `release` when you are done with it, and when your task is finished.
+- Call `release` when your task is finished.
 - Orbit leaves password and card fields out of snapshots. Don't ask the person for passwords; ask them to sign in themselves in your window.";
 
 /// Every tool, in the order MCP lists them.
@@ -113,7 +113,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "tabs",
         title: "List tabs",
-        description: "The tabs you may use: those in your window, and in any window you have taken over. Each has an id, a title, an address, whether it is loading, and which one shows.",
+        description: "The tabs in your window. Each has an id, a title, an address, whether it is loading, and which one shows.",
         input: || object(json!({}), &[]),
         read_only: true,
         asks_the_person: false,
@@ -163,7 +163,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "read",
         title: "Read a page",
-        description: "The page's text, for reading: its article as reader mode finds it, or its visible text when it has none.",
+        description: "The page's visible text, for reading.",
         input: || object(json!({ "tab": tab() }), &[]),
         read_only: true,
         asks_the_person: false,
@@ -325,25 +325,9 @@ pub static TOOLS: &[Tool] = &[
         asks_the_person: true,
     },
     Tool {
-        name: "take_over",
-        title: "Use one of the person's windows",
-        description: "Asks the person to let you use one of their own windows: the one in front, or the one showing a space. Only when they want you to. Answers with its tabs once they allow it.",
-        input: || {
-            object(
-                json!({
-                    "space": { "type": "string", "description": "The space whose window to use. Leave out for the window in front." },
-                    "reason": { "type": "string", "description": "What you will do, in a sentence the person will read." },
-                }),
-                &["reason"],
-            )
-        },
-        read_only: false,
-        asks_the_person: true,
-    },
-    Tool {
         name: "release",
         title: "Finish",
-        description: "Lets go of any window you took over, and marks your own window as finished. Call it when your task is done.",
+        description: "Tells Orbit you are done. Call it when your task is finished.",
         input: || {
             object(
                 json!({
@@ -399,6 +383,22 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    #[test]
+    fn the_instructions_name_only_tools_there_are() {
+        // Answers and levels the instructions quote, which are not tools.
+        let not_tools = ["stopped", "paused", "stale_ref", "ask"];
+        for (index, quoted) in INSTRUCTIONS.split('`').enumerate() {
+            if index % 2 == 1 && !not_tools.contains(&quoted) {
+                assert!(find(quoted).is_some(), "the instructions name `{quoted}`");
+            }
+        }
+    }
+
+    #[test]
+    fn taking_over_windows_is_not_offered_until_it_is_built() {
+        assert!(find("take_over").is_none());
     }
 
     #[test]

@@ -65,7 +65,9 @@ tried there (see [Tried on a Mac](#tried-on-a-mac)):
     open a space for good. A space with no level answers as if there were
     no such space.
 
-  `take_over` answers `not_yet`.
+  `take_over` is left out of the tool list until it is built: an agent that
+  calls it anyway is told there is no such tool. `release` only answers, for
+  now: the window shows Finished when the agent disconnects.
 
   - **what the person sees of it:** a window in a space with no color of
     its own. A strip on the window's glass has, after the window's own
@@ -225,16 +227,16 @@ window and the page tools, the Agents tab, the cursor, and taking over.
   - a strip at the top with the agent's name, what it is doing, and Stop;
   - a cursor of its own that glides to what it clicks, rings it, and ripples
     as it clicks. Your own pointer is never moved.
-- **Esc** in that window stops the agent. So does Stop, and so does closing
-  the window. The agent's next call gets "The person stopped you".
-- **You step in by clicking, scrolling or typing** in the agent's page, not
-  by moving the mouse over it. Passing over the window on the way to
-  something else changes nothing. Stepping in pauses the agent:
-  - the strip says "You're using this window" and shows Resume;
-  - the agent's calls answer "paused: the person is using this window" at
-    once, so it can tell its user, rather than waiting;
-  - Resume hands the window back. Its next call should take a new snapshot,
-    since you may have changed the page.
+- **Take over**, or Esc, in that window gives it to you (as built, this
+  replaced the Stop and Resume first planned here):
+  - the agent's calls answer "paused" at once, so it can tell its user,
+    rather than waiting;
+  - Hand back gives the window back. Its next call should take a new
+    snapshot, since you may have changed the page;
+  - until you take over, a click or key in the agent's page only says "Take
+    over to use this window".
+- **Closing the window** stops the agent: its calls answer "stopped" from
+  then on.
 - **It's always clear that an agent is at work:**
   - in its own window: the edge, the strip and the cursor;
   - in your windows: a small mark in the sidebar on each space an agent is
@@ -286,7 +288,7 @@ after the page changes.
 | `navigate` | `tab`, `url` or `action` (back, forward, reload) | the address it got to |
 | `close_tab` | `tab` | |
 | `snapshot` | `tab`, `interactive` (default true), `selector` | the page as a list, `- button "Sign in" [ref=e34]` |
-| `read` | `tab` | the page as readable text: reader mode's article, or the page's text when there is no article |
+| `read` | `tab` | the page's visible text (reader mode's article is planned) |
 | `click` | `ref`, `double`, `button` | what was clicked, or what covered it |
 | `type` | `ref`, `text`, `clear`, `submit` | |
 | `press` | `key`, `modifiers` | |
@@ -297,8 +299,8 @@ after the page changes.
 | `screenshot` | `tab`, `ref`, `full_page` | a PNG, as MCP image content |
 | `spaces` | | the spaces this agent may see, each with its level (Ask or Allowed), and which one its window is in |
 | `switch_space` | `space`, `reason` | moves its window into that space. For an Ask space it waits for your answer |
-| `take_over` | `space` or `front`, `reason` | waits for your answer; then that window's tabs |
-| `release` | `summary` | lets go of taken-over windows and marks the agent window finished |
+| `take_over` | `space` or `front`, `reason` | planned, not listed yet: waits for your answer; then that window's tabs |
+| `release` | `summary` | answers "Done." for now; planned: lets go of taken-over windows and marks the agent window finished |
 
 `tab` may be left out to mean the tab showing in the agent window. Tab ids are
 strings such as `w2-t14`, because tab ids are only unique within a window
@@ -310,7 +312,8 @@ as a separate grant.
 **Server instructions.** MCP lets a server send a short guide when a client
 connects, and Claude Code passes it to the model. Orbit's guide explains the
 snapshot loop, that refs go stale after a navigation, that the agent works in a
-window of its own, and that `take_over` asks the person. This replaces a
+window of its own, and what Take over and closing the window do to its
+calls. This replaces a
 separate skill file.
 
 ## In Orbit
@@ -561,7 +564,5 @@ Settled on 2026-11-26:
 
 Proposed, not yet agreed:
 
-- Clicking, scrolling or typing in the agent's page pauses it until Resume;
-  moving the mouse over it doesn't.
 - The sidebar mark in your windows on spaces an agent is working in.
 - Taking over always asks, even in an Allowed space.

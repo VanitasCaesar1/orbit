@@ -15,7 +15,8 @@
 //!
 //! What is built so far: the socket, the agent's window, the tools that work
 //! in it, and going into those of the person's spaces they have opened to
-//! agents. Taking over the person's own windows answers `not_yet`.
+//! agents. Taking over the person's own windows is not built: `take_over` is
+//! left out of the tool list.
 
 pub mod access;
 pub mod page;
