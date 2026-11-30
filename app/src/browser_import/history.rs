@@ -351,9 +351,9 @@ pub fn search(profile: &str, query: &str, limit: usize) -> Vec<Page> {
     })
 }
 
-/// Forgets visits from the last `span`, or every one without a span, along
-/// with pages that have none left.
-pub fn clear_within(span: Option<Duration>) {
+/// Forgets a profile's visits from the last `span`, or all its visits without
+/// a span, along with pages that have none left.
+pub fn clear_within(profile: &str, span: Option<Duration>) {
     let Some(path) = store_path().filter(|path| path.is_file()) else {
         return;
     };
@@ -363,7 +363,7 @@ pub fn clear_within(span: Option<Duration>) {
             .unwrap_or_default();
         now.saturating_sub(span).as_millis() as i64
     });
-    if let Err(error) = clear_in(&path, since) {
+    if let Err(error) = clear_in(&path, profile, since) {
         log::warn!("could not clear history: {error}");
     }
 }
@@ -389,18 +389,23 @@ fn forget_in(path: &Path, url: &str) -> rusqlite::Result<()> {
     transaction.commit()
 }
 
-fn clear_in(path: &Path, since: i64) -> rusqlite::Result<()> {
+fn clear_in(path: &Path, profile: &str, since: i64) -> rusqlite::Result<()> {
     let store = open_store(path)?;
     let transaction = store.unchecked_transaction()?;
-    transaction.execute("DELETE FROM visits WHERE visited_at >= ?1", [since])?;
     transaction.execute(
-        "DELETE FROM pages WHERE last_visit >= ?1 AND id NOT IN (SELECT page FROM visits)",
-        [since],
+        "DELETE FROM visits WHERE visited_at >= ?2
+         AND page IN (SELECT id FROM pages WHERE profile = ?1)",
+        params![profile, since],
+    )?;
+    transaction.execute(
+        "DELETE FROM pages WHERE profile = ?1 AND last_visit >= ?2
+         AND id NOT IN (SELECT page FROM visits)",
+        params![profile, since],
     )?;
     transaction.execute(
         "UPDATE pages SET last_visit = (SELECT max(visited_at) FROM visits WHERE page = pages.id)
-         WHERE last_visit >= ?1",
-        [since],
+         WHERE profile = ?1 AND last_visit >= ?2",
+        params![profile, since],
     )?;
     transaction.commit()?;
     // Deleted rows otherwise stay readable in the file.
@@ -412,31 +417,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clearing_forgets_recent_visits_and_keeps_older_ones() {
+    fn clearing_keeps_older_visits_and_other_profiles_history() {
+        let main = crate::extensions::MAIN_PROFILE;
         let scratch = Scratch::new("clear");
         let path = scratch.0.join("store.sqlite");
         let store = open_store(&path).unwrap();
         store
             .execute_batch(
                 "INSERT INTO pages VALUES
-                    (1, 'main', 'https://old.example/', 'Old', 1, 0, 100),
-                    (2, 'main', 'https://new.example/', 'New', 1, 0, 900),
-                    (3, 'main', 'https://both.example/', 'Both', 2, 0, 900);
-                 INSERT INTO visits VALUES (1, 100, 0), (2, 900, 0), (3, 100, 0), (3, 900, 0);",
+                    (1, '', 'https://old.example/', 'Old', 1, 0, 100),
+                    (2, '', 'https://new.example/', 'New', 1, 0, 900),
+                    (3, '', 'https://both.example/', 'Both', 2, 0, 500),
+                    (4, 'profile-work', 'https://new.example/', 'Work', 2, 0, 950),
+                    (5, 'profile-work', 'https://unvisited.example/', 'No visits imported', 1, 0, 900);
+                 INSERT INTO visits VALUES
+                    (1, 100, 0), (2, 900, 0), (3, 100, 0), (3, 500, 0), (4, 900, 0);",
             )
             .unwrap();
         drop(store);
-        clear_in(&path, 500).unwrap();
-        assert!(search_in(&path, "main", "new.example", 5)
-            .unwrap()
-            .is_empty());
-        assert_eq!(search_in(&path, "main", "old.example", 5).unwrap().len(), 1);
+        let work_pages = || search_in(&path, "profile-work", "", 5).unwrap();
+        let before = work_pages();
+        clear_in(&path, main, 500).unwrap();
+        assert!(search_in(&path, main, "new.example", 5).unwrap().is_empty());
+        assert_eq!(search_in(&path, main, "old.example", 5).unwrap().len(), 1);
         assert_eq!(
-            search_in(&path, "main", "both.example", 5).unwrap().len(),
-            1
+            search_in(&path, main, "both.example", 5).unwrap()[0].last_visit,
+            100
         );
-        clear_in(&path, i64::MIN).unwrap();
-        assert!(search_in(&path, "main", "example", 5).unwrap().is_empty());
+        assert_eq!(work_pages(), before);
+        clear_in(&path, main, i64::MIN).unwrap();
+        assert!(search_in(&path, main, "", 5).unwrap().is_empty());
+        assert_eq!(work_pages(), before);
+        assert_eq!(count(&path, "visits"), 1);
     }
 
     struct Scratch(PathBuf);

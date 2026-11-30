@@ -22,7 +22,7 @@ use crate::{
     },
     default_browser,
     downloads::Downloads,
-    extensions::page_url,
+    extensions::{page_url, MAIN_PROFILE},
     history::{self, History},
     prefs, reader, settings,
     settings::Settings,
@@ -216,7 +216,7 @@ fn apply_privacy(cx: &App) {
 /// The hidden page is up: what had to wait for it can go ahead.
 fn on_core_ready(cx: &mut App) {
     apply_privacy(cx);
-    refresh_history(crate::extensions::MAIN_PROFILE, cx);
+    refresh_history(MAIN_PROFILE, cx);
     // A first run's window has waited for this: its page can load now. The
     // page says when it is done, and only then is the profile through it.
     if let Some(handle) = front_window(cx) {
@@ -467,8 +467,8 @@ fn import_safari(cx: &mut App) {
     .detach();
 }
 
-/// Chromium has cleared its history. This is the copy only the browser knows
-/// of: the Downloads page's list. `hours` of zero is all of it.
+/// Chromium has cleared Main's history. Clear the Downloads list and Main's
+/// imported history for the same period. Zero hours means all time.
 fn clear_own_history(hours: Option<u64>, cx: &mut App) {
     let hours = hours.unwrap_or(0);
     let span = (hours > 0).then(|| Duration::from_secs(hours.saturating_mul(3600)));
@@ -476,7 +476,7 @@ fn clear_own_history(hours: Option<u64>, cx: &mut App) {
         downloads.forget_finished_within(span, cx)
     });
     cx.background_executor()
-        .spawn(async move { crate::browser_import::history::clear_within(span) })
+        .spawn(async move { crate::browser_import::history::clear_within(MAIN_PROFILE, span) })
         .detach();
 }
 
