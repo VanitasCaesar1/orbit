@@ -122,6 +122,17 @@ wrap_app! {
                     command_line,
                     "SuppressFullscreenFromUnfocusedView",
                 );
+
+                // "Sign in with Google" through FedCM (Google One Tap, as on
+                // claude.ai's login page): Chromium shows the account chooser
+                // as Chrome's own dialog, which hangs off a Chrome window our
+                // tabs do not have, and it dereferences null in
+                // `IdentityDialogController::TrySetAccountView` and takes the
+                // whole browser down. With FedCM off the page has no
+                // `IdentityCredential` and a request for one is refused
+                // (NotSupportedError), so a site has to use its other way in,
+                // such as Google's own popup or redirect.
+                super::devtools_pipe::disable_feature(command_line, "FedCm");
             }
             if let Some(port) = self.config.remote_debugging_port {
                 command_line.append_switch_with_value(
