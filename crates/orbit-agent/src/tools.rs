@@ -152,7 +152,7 @@ pub static TOOLS: &[Tool] = &[
                 json!({
                     "tab": tab(),
                     "interactive": { "type": "boolean", "default": true, "description": "Only what can be clicked, typed in or chosen. False adds headings and text." },
-                    "selector": { "type": "string", "description": "Only the part of the page matching this CSS selector." },
+                    "selector": { "type": "string", "description": "Only the parts of the page matching this CSS selector, every match, such as `fieldset` for each group of options in a form." },
                 }),
                 &[],
             )

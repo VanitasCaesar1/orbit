@@ -9,7 +9,7 @@
 //! as code.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     thread,
     time::{Duration, Instant},
 };
@@ -70,13 +70,13 @@ impl Page {
             .ok_or_else(|| "the page has no document".to_string())
     }
 
-    /// The page as an agent reads it: all of it, or the part under the first
-    /// element matching `selector`.
+    /// The page as an agent reads it: all of it, or the parts under the
+    /// elements matching `selector`, every one of them up to [`MATCHES`].
     pub fn snapshot(&self, interactive: bool, selector: Option<&str>) -> Result<Snapshot, String> {
         let tree = self.call("Accessibility.getFullAXTree", json!({}))?;
         let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
         let nodes = match selector {
-            Some(selector) => under(&nodes, self.find(selector)?),
+            Some(selector) => under(&nodes, &self.find_all(selector)?),
             None => nodes,
         };
         let options = Options {
@@ -89,20 +89,30 @@ impl Page {
         Ok(snapshot::build(&nodes, &secret, options))
     }
 
-    /// The first element matching a CSS selector.
-    fn find(&self, selector: &str) -> Result<i64, String> {
+    /// The elements matching a CSS selector, in the page's order, the first
+    /// [`MATCHES`] of them.
+    fn find_all(&self, selector: &str) -> Result<Vec<i64>, String> {
         let document = self.call("DOM.getDocument", json!({ "depth": 0 }))?;
         let root = document["root"]["nodeId"].as_i64().unwrap_or(0);
         let found = self.call(
-            "DOM.querySelector",
+            "DOM.querySelectorAll",
             json!({ "nodeId": root, "selector": selector }),
         )?;
-        let node = found["nodeId"].as_i64().filter(|node| *node != 0);
-        let node = node.ok_or_else(|| format!("Nothing on the page matches `{selector}`."))?;
-        let described = self.call("DOM.describeNode", json!({ "nodeId": node }))?;
-        described["node"]["backendNodeId"]
-            .as_i64()
-            .ok_or_else(|| "the element has no id".to_string())
+        let matched = found["nodeIds"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut elements = Vec::new();
+        for node in matched.iter().filter_map(Value::as_i64).take(MATCHES) {
+            let described = self.call("DOM.describeNode", json!({ "nodeId": node }))?;
+            if let Some(element) = described["node"]["backendNodeId"].as_i64() {
+                elements.push(element);
+            }
+        }
+        if elements.is_empty() {
+            return Err(format!("Nothing on the page matches `{selector}`."));
+        }
+        Ok(elements)
     }
 
     /// The fields whose values an agent is never shown: passwords, cards and
@@ -127,12 +137,26 @@ impl Page {
 
     /// The middle of an element, in the page's view, after bringing it into
     /// view.
+    ///
+    /// The page is scrolled here at once, and only when the element is not
+    /// whole in view: DevTools' own `DOM.scrollIntoViewIfNeeded` follows a
+    /// page's smooth scrolling, so the element was measured on its way, and
+    /// it stops once any of the element shows, which can leave its middle
+    /// past the edge. Both sent clicks to nothing (apple.com's store).
     fn middle_of(&self, node: i64) -> Result<(f64, f64), Trouble> {
-        self.call(
-            "DOM.scrollIntoViewIfNeeded",
-            json!({ "backendNodeId": node }),
-        )
-        .map_err(gone_or_failed)?;
+        let element = self.object_of(node)?;
+        let function = "function() {
+            const element = this.nodeType === 1 ? this : this.parentElement;
+            if (!element || !element.isConnected) return;
+            const view = element.ownerDocument.defaultView;
+            const box = element.getBoundingClientRect();
+            const whole = box.top >= 0 && box.left >= 0
+                && box.bottom <= view.innerHeight && box.right <= view.innerWidth;
+            if (!whole) {
+                element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+            }
+        }";
+        self.run_on(&element, function, &[])?;
         let quads = self
             .call("DOM.getContentQuads", json!({ "backendNodeId": node }))
             .map_err(gone_or_failed)?;
@@ -153,26 +177,26 @@ impl Page {
     }
 
     /// What is on top at a point, if it is not `node`, something inside it,
-    /// or something it is inside.
+    /// something it is inside, or part of its label: the swatch a radio
+    /// button sits invisibly over is the radio button, as far as a click goes.
+    ///
+    /// Asked of the page, with `document.elementFromPoint`, which is how the
+    /// page finds what a click lands on. DevTools' `DOM.getNodeForLocation`
+    /// was asked before, and named a sticky header over an option that was
+    /// in plain view and took clicks (apple.com's store, 2026-11-30).
     fn cover_at(&self, node: i64, (x, y): (f64, f64)) -> Result<Option<String>, Trouble> {
-        let hit = self.call(
-            "DOM.getNodeForLocation",
-            json!({ "x": x.round() as i64, "y": y.round() as i64, "includeUserAgentShadowDOM": true }),
-        );
-        // Nothing there to hit, as outside the view: let the click say.
-        let Some(hit) = hit.ok().and_then(|hit| hit["backendNodeId"].as_i64()) else {
-            return Ok(None);
-        };
-        if hit == node {
-            return Ok(None);
-        }
         let target = self.object_of(node)?;
-        let Ok(other) = self.object_of(hit) else {
-            return Ok(None);
-        };
         let answer = self.run_on(
             &target,
-            "function(hit) {
+            "function(x, y) {
+                // In a frame, the point is the main page's, not the frame's:
+                // let the click say.
+                if (this.ownerDocument !== document) return '';
+                // Brought into view only in part, an element's middle can be
+                // past the edge, where a click lands on nothing.
+                if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return 'OUTSIDE';
+                const hit = document.elementFromPoint(x, y);
+                if (!hit) return 'OUTSIDE';
                 const inside = (outer, inner) => {
                     for (let node = inner; node; node = node.parentNode || node.host) {
                         if (node === outer) return true;
@@ -180,6 +204,8 @@ impl Page {
                     return false;
                 };
                 if (inside(this, hit) || inside(hit, this)) return '';
+                const labels = this.labels ? [...this.labels] : [];
+                if (labels.some(label => inside(label, hit))) return '';
                 const element = hit.nodeType === 1 ? hit : hit.parentElement;
                 if (!element) return '';
                 const text = (element.innerText || element.getAttribute('aria-label') || '')
@@ -188,8 +214,12 @@ impl Page {
                     + (element.id ? '#' + element.id : '');
                 return text ? name + ' \"' + text + '\"' : name;
             }",
-            &[json!({ "objectId": other })],
+            &[json!({ "value": x }), json!({ "value": y })],
         )?;
+        let answer = match answer.as_str() {
+            Some("OUTSIDE") => json!(OUTSIDE),
+            _ => answer,
+        };
         Ok(answer
             .as_str()
             .filter(|cover| !cover.is_empty())
@@ -237,12 +267,76 @@ impl Page {
     }
 
     /// Where to click an element: its middle, once it is in view. Fails if
-    /// something covers it there.
+    /// it is disabled, which a click would pass over without a word, or if
+    /// something covers it there even with it in the middle of the view.
     pub fn aim(&self, node: i64) -> Result<(f64, f64), Trouble> {
+        // A form often turns on its next step a moment after the one before
+        // is chosen: give it that moment before saying no.
+        let mut disabled = self.is_disabled(node)?;
+        for _ in 0..ENABLE_TRIES {
+            if !disabled {
+                break;
+            }
+            thread::sleep(UNCOVER_WAIT);
+            disabled = self.is_disabled(node)?;
+        }
+        if disabled {
+            return Err(Trouble::Failed(
+                "That element is disabled, so clicking it does nothing. The page may want \
+                 something chosen before it first: take a new snapshot."
+                    .into(),
+            ));
+        }
         let at = self.middle_of(node)?;
-        match self.cover_at(node, at)? {
-            Some(cover) => Err(Trouble::Covered(cover)),
-            None => Ok(at),
+        if self.cover_at(node, at)?.is_none() {
+            return Ok(at);
+        }
+        // Brought into view at an edge, an element is often under a header
+        // or bar that stays on screen there. In the middle it is clear of
+        // it, once a bar that slides away as the page scrolls has gone.
+        self.to_middle(node)?;
+        let mut cover = None;
+        for _ in 0..UNCOVER_TRIES {
+            let at = self.middle_of(node)?;
+            cover = self.cover_at(node, at)?;
+            if cover.is_none() {
+                return Ok(at);
+            }
+            thread::sleep(UNCOVER_WAIT);
+        }
+        match cover {
+            Some(cover) if cover == OUTSIDE => Err(Trouble::Failed(
+                "Nothing was clicked: the element could not be brought into view.".into(),
+            )),
+            cover => Err(Trouble::Covered(cover.unwrap_or_default())),
+        }
+    }
+
+    /// Scrolls the page until an element is in the middle of the view.
+    fn to_middle(&self, node: i64) -> Result<(), Trouble> {
+        let element = self.object_of(node)?;
+        let function = "function() {
+            this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        }";
+        self.run_on(&element, function, &[]).map(|_| ())
+    }
+
+    /// Whether an element, or the form part it is in, is disabled.
+    /// An element the page has taken out, as when it draws a part of a form
+    /// again, is [`Trouble::Gone`]: its ref is stale, though the page is the
+    /// same, and a new snapshot has the element that took its place.
+    fn is_disabled(&self, node: i64) -> Result<bool, Trouble> {
+        let element = self.object_of(node)?;
+        let function = "function() {
+            if (!this.isConnected) return 'gone';
+            const element = this.nodeType === 1 ? this : this.parentElement;
+            if (!element) return false;
+            if (element.matches(':disabled')) return true;
+            return !!element.closest('[aria-disabled=\"true\"]');
+        }";
+        match self.run_on(&element, function, &[])? {
+            Value::String(gone) if gone == "gone" => Err(Trouble::Gone),
+            answer => Ok(answer == json!(true)),
         }
     }
 
@@ -560,40 +654,81 @@ fn is_secret_field(node: &Value) -> bool {
     })
 }
 
-/// The accessibility nodes under the one for DOM node `root`, with that one
-/// made the tree's root.
-fn under(nodes: &[Value], root: i64) -> Vec<Value> {
-    let Some(top) = nodes
+/// How long a cover gets to move off an element brought to the middle of
+/// the view, such as a bar that slides away when the page scrolls up: in
+/// all, about half a second.
+const UNCOVER_TRIES: usize = 5;
+const UNCOVER_WAIT: Duration = Duration::from_millis(120);
+
+/// What [`Page::cover_at`] says when the point is outside the view, which
+/// [`Page::aim`] treats as a cover: the element is brought to the middle.
+const OUTSIDE: &str = "outside the view";
+
+/// How long a disabled element gets to be turned on, in steps of
+/// [`UNCOVER_WAIT`]: about a second.
+const ENABLE_TRIES: usize = 8;
+
+/// How many of the elements a selector matches a snapshot shows: enough
+/// for every option in a form, few enough to stay a part of the page.
+const MATCHES: usize = 50;
+
+/// The accessibility nodes under those for the DOM nodes `roots`. One root
+/// becomes the tree's root; several go under a root of their own that shows
+/// nothing, in the order given, and one inside another is shown once.
+fn under(nodes: &[Value], roots: &[i64]) -> Vec<Value> {
+    let by_id: HashMap<&str, &Value> = nodes
         .iter()
-        .find(|node| node["backendDOMNodeId"].as_i64() == Some(root))
-    else {
-        return Vec::new();
-    };
+        .filter_map(|node| Some((node["nodeId"].as_str()?, node)))
+        .collect();
     let mut kept = Vec::new();
-    let mut wanted: Vec<String> = vec![top["nodeId"].as_str().unwrap_or_default().to_string()];
+    let mut tops = Vec::new();
     let mut seen = HashSet::new();
-    while let Some(id) = wanted.pop() {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        let Some(node) = nodes
+    for root in roots {
+        let Some(top) = nodes
             .iter()
-            .find(|node| node["nodeId"].as_str() == Some(&id))
+            .find(|node| node["backendDOMNodeId"].as_i64() == Some(*root))
         else {
             continue;
         };
-        let children = node["childIds"].as_array().into_iter().flatten();
-        wanted.extend(children.filter_map(Value::as_str).map(str::to_string));
-        let mut node = node.clone();
-        if kept.is_empty() {
-            if let Some(top) = node.as_object_mut() {
-                top.remove("parentId");
+        let top_id = top["nodeId"].as_str().unwrap_or_default();
+        if seen.contains(top_id) {
+            continue;
+        }
+        tops.push(top_id.to_string());
+        let mut wanted = vec![top_id];
+        let first = kept.len();
+        while let Some(id) = wanted.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(node) = by_id.get(id) else {
+                continue;
+            };
+            let children = node["childIds"].as_array().into_iter().flatten();
+            // In reverse, so the first child comes off the stack first.
+            let children: Vec<_> = children.filter_map(Value::as_str).collect();
+            wanted.extend(children.into_iter().rev());
+            kept.push((*node).clone());
+        }
+        if let Some(top) = kept.get_mut(first).and_then(Value::as_object_mut) {
+            top.remove("parentId");
+        }
+    }
+    if tops.len() > 1 {
+        for node in kept.iter_mut() {
+            let id = node["nodeId"].as_str().unwrap_or_default();
+            if tops.iter().any(|top| top == id) {
+                node["parentId"] = json!(MATCHES_ROOT);
             }
         }
-        kept.push(node);
+        let root = json!({ "nodeId": MATCHES_ROOT, "ignored": true, "childIds": tops });
+        kept.insert(0, root);
     }
     kept
 }
+
+/// The made-up node the matches of a selector go under.
+const MATCHES_ROOT: &str = "orbit-matches";
 
 /// A key as DevTools wants it described.
 struct Key {
@@ -706,14 +841,38 @@ mod tests {
             json!({ "nodeId": "3", "parentId": "2", "childIds": [], "backendDOMNodeId": 30 }),
             json!({ "nodeId": "5", "parentId": "1", "childIds": [], "backendDOMNodeId": 50 }),
         ];
-        let part = under(&nodes, 20);
+        let part = under(&nodes, &[20]);
         let ids: Vec<_> = part
             .iter()
             .map(|node| node["nodeId"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["2", "3"]);
         assert!(part[0].get("parentId").is_none());
-        assert!(under(&nodes, 99).is_empty());
+        assert!(under(&nodes, &[99]).is_empty());
+    }
+
+    #[test]
+    fn several_matches_are_all_kept_under_a_root_that_shows_nothing() {
+        let nodes = vec![
+            json!({ "nodeId": "1", "childIds": ["2", "5"], "backendDOMNodeId": 10 }),
+            json!({ "nodeId": "2", "parentId": "1", "childIds": ["3"], "backendDOMNodeId": 20 }),
+            json!({ "nodeId": "3", "parentId": "2", "childIds": [], "backendDOMNodeId": 30 }),
+            json!({ "nodeId": "5", "parentId": "1", "childIds": [], "backendDOMNodeId": 50 }),
+        ];
+        // 30 is inside 20, so it is not shown twice.
+        let part = under(&nodes, &[20, 50, 30]);
+        let ids: Vec<_> = part
+            .iter()
+            .map(|node| node["nodeId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [MATCHES_ROOT, "2", "3", "5"]);
+        assert_eq!(part[0]["ignored"], true);
+        assert_eq!(part[0]["childIds"], json!(["2", "5"]));
+        assert_eq!(part[1]["parentId"], MATCHES_ROOT);
+        assert_eq!(part[3]["parentId"], MATCHES_ROOT);
+        // What the agent is shown: both matches, and nothing for the root.
+        let snapshot = crate::agent::snapshot::build(&part, &HashSet::new(), Options::default());
+        assert!(!snapshot.text.contains(MATCHES_ROOT));
     }
 
     #[test]

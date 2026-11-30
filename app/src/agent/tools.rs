@@ -1066,6 +1066,10 @@ async fn click(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
     let went = off_main(cx, move || {
         let page = attach_to_act(&target, &live)?;
         let before = page.document().map_err(failed)?;
+        // Aimed again, after the cursor's glide: a page that was still
+        // scrolling, as one does on its own after a choice, has moved the
+        // element since, and the first aim would click whatever is there now.
+        let at = page.aim(node).map_err(trouble)?;
         page.click_at(at, button, double).map_err(trouble)?;
         Ok(followed(&page, &before))
     })
