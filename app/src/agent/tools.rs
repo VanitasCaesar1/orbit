@@ -1047,6 +1047,11 @@ fn followed(page: &Page, before: &str) -> Option<String> {
     page.address().ok()
 }
 
+/// How many times a click follows an element the page moves before it is
+/// pressed, and how far it may have moved, in pixels, and still be pressed.
+const GLIDES: usize = 3;
+const MOVED: f64 = 4.;
+
 async fn click(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
     let (tab, target, node, name) = element(connection, params, cx).await?;
     let button = match params.get("button").and_then(Value::as_str) {
@@ -1061,19 +1066,42 @@ async fn click(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Val
     // Where, first, so the person sees the cursor get there before it
     // clicks.
     let aimed = target.clone();
-    let at = off_main(cx, move || attach(&aimed)?.aim(node).map_err(trouble)).await?;
-    let live = points(connection, tab, at, true, cx).await?;
-    let went = off_main(cx, move || {
-        let page = attach_to_act(&target, &live)?;
-        let before = page.document().map_err(failed)?;
-        // Aimed again, after the cursor's glide: a page that was still
-        // scrolling, as one does on its own after a choice, has moved the
-        // element since, and the first aim would click whatever is there now.
-        let at = page.aim(node).map_err(trouble)?;
-        page.click_at(at, button, double).map_err(trouble)?;
-        Ok(followed(&page, &before))
-    })
-    .await?;
+    let mut at = off_main(cx, move || attach(&aimed)?.aim(node).map_err(trouble)).await?;
+    let mut went = None;
+    for _ in 0..GLIDES {
+        let live = points(connection, tab, at, true, cx).await?;
+        let target = target.clone();
+        // Looked at once more right before the press, with no waiting, by
+        // the agent that may still act: a page still scrolling, as one does
+        // on its own after a choice, has moved the element during the glide,
+        // and the press would land on whatever is there now. Then the cursor
+        // goes to where it is, so it shows where the click lands.
+        let pressed = off_main(cx, move || {
+            let page = attach_to_act(&target, &live)?;
+            let now = page.aim_now(node).map_err(trouble)?;
+            if (now.0 - at.0).abs() > MOVED || (now.1 - at.1).abs() > MOVED {
+                return Ok(Err(now));
+            }
+            let before = page.document().map_err(failed)?;
+            page.click_at(now, button, double).map_err(trouble)?;
+            Ok(Ok(followed(&page, &before)))
+        })
+        .await?;
+        match pressed {
+            Ok(followed) => {
+                went = Some(followed);
+                break;
+            }
+            Err(now) => at = now,
+        }
+    }
+    let Some(went) = went else {
+        return Err(failed(
+            "Nothing was clicked: the page kept moving the element. Wait for it to settle, \
+             then take a new snapshot."
+                .into(),
+        ));
+    };
     let text = match went {
         Some(to) => format!("Clicked {name}. The page went to {to}. Take a new snapshot."),
         None => format!("Clicked {name}. Take a new snapshot to see what changed."),

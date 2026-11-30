@@ -75,9 +75,12 @@ impl Page {
     pub fn snapshot(&self, interactive: bool, selector: Option<&str>) -> Result<Snapshot, String> {
         let tree = self.call("Accessibility.getFullAXTree", json!({}))?;
         let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
-        let nodes = match selector {
-            Some(selector) => under(&nodes, &self.find_all(selector)?),
-            None => nodes,
+        let (nodes, matched) = match selector {
+            Some(selector) => {
+                let (elements, matched) = self.find_all(selector)?;
+                (under(&nodes, &elements), matched)
+            }
+            None => (nodes, 0),
         };
         let options = Options {
             interactive,
@@ -86,12 +89,19 @@ impl Page {
         let secret = self.secret_fields().map_err(|error| {
             format!("The page's fields could not be checked for secrets: {error}")
         })?;
-        Ok(snapshot::build(&nodes, &secret, options))
+        let mut snapshot = snapshot::build(&nodes, &secret, options);
+        if matched > MATCHES {
+            snapshot.text.push_str(&format!(
+                "(The first {MATCHES} of the {matched} elements matching the selector: \
+                 a narrower selector shows the rest.)\n"
+            ));
+        }
+        Ok(snapshot)
     }
 
     /// The elements matching a CSS selector, in the page's order, the first
     /// [`MATCHES`] of them.
-    fn find_all(&self, selector: &str) -> Result<Vec<i64>, String> {
+    fn find_all(&self, selector: &str) -> Result<(Vec<i64>, usize), String> {
         let document = self.call("DOM.getDocument", json!({ "depth": 0 }))?;
         let root = document["root"]["nodeId"].as_i64().unwrap_or(0);
         let found = self.call(
@@ -112,7 +122,7 @@ impl Page {
         if elements.is_empty() {
             return Err(format!("Nothing on the page matches `{selector}`."));
         }
-        Ok(elements)
+        Ok((elements, matched.len()))
     }
 
     /// The fields whose values an agent is never shown: passwords, cards and
@@ -138,25 +148,49 @@ impl Page {
     /// The middle of an element, in the page's view, after bringing it into
     /// view.
     ///
-    /// The page is scrolled here at once, and only when the element is not
-    /// whole in view: DevTools' own `DOM.scrollIntoViewIfNeeded` follows a
-    /// page's smooth scrolling, so the element was measured on its way, and
-    /// it stops once any of the element shows, which can leave its middle
-    /// past the edge. Both sent clicks to nothing (apple.com's store).
+    /// The page is scrolled here at once: first as little as shows the whole
+    /// element in every list or panel it scrolls in, then, if it is still not
+    /// whole in the window, to the window's middle (an element taller than
+    /// the window, to its top). DevTools' own `DOM.scrollIntoViewIfNeeded`
+    /// follows a page's smooth scrolling, so the element was measured on its
+    /// way, and stops once any of it shows, which can leave its middle past
+    /// the edge. Both sent clicks to nothing (apple.com's store).
+    ///
+    /// In a frame the frame's window says nothing of where the frame is in
+    /// the page, so there DevTools scrolls, as before.
     fn middle_of(&self, node: i64) -> Result<(f64, f64), Trouble> {
         let element = self.object_of(node)?;
         let function = "function() {
+            if (!this.isConnected) return 'gone';
             const element = this.nodeType === 1 ? this : this.parentElement;
-            if (!element || !element.isConnected) return;
+            if (!element) return '';
             const view = element.ownerDocument.defaultView;
+            if (view !== view.top) return 'frame';
+            const instant = (block) =>
+                element.scrollIntoView({ block, inline: 'nearest', behavior: 'instant' });
+            instant('nearest');
             const box = element.getBoundingClientRect();
-            const whole = box.top >= 0 && box.left >= 0
-                && box.bottom <= view.innerHeight && box.right <= view.innerWidth;
-            if (!whole) {
-                element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-            }
+            const tall = box.height > view.innerHeight;
+            const down = tall
+                ? box.top < view.innerHeight && box.bottom > 0
+                : box.top >= 0 && box.bottom <= view.innerHeight;
+            const across = box.width > view.innerWidth
+                ? box.left < view.innerWidth && box.right > 0
+                : box.left >= 0 && box.right <= view.innerWidth;
+            if (!down || !across) instant(tall ? 'start' : 'center');
+            return '';
         }";
-        self.run_on(&element, function, &[])?;
+        match self.run_on(&element, function, &[])?.as_str() {
+            Some("gone") => return Err(Trouble::Gone),
+            Some("frame") => {
+                self.call(
+                    "DOM.scrollIntoViewIfNeeded",
+                    json!({ "backendNodeId": node }),
+                )
+                .map_err(gone_or_failed)?;
+            }
+            _ => {}
+        }
         let quads = self
             .call("DOM.getContentQuads", json!({ "backendNodeId": node }))
             .map_err(gone_or_failed)?;
@@ -189,14 +223,21 @@ impl Page {
         let answer = self.run_on(
             &target,
             "function(x, y) {
-                // In a frame, the point is the main page's, not the frame's:
-                // let the click say.
-                if (this.ownerDocument !== document) return '';
+                // This runs in the element's own frame, and the point is the
+                // main page's: in a frame there is nothing to compare it
+                // with, so let the click say.
+                if (window !== window.top) return '';
                 // Brought into view only in part, an element's middle can be
                 // past the edge, where a click lands on nothing.
                 if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return 'OUTSIDE';
-                const hit = document.elementFromPoint(x, y);
+                let hit = document.elementFromPoint(x, y);
                 if (!hit) return 'OUTSIDE';
+                // The page answers with the outermost shadow host: look in.
+                while (hit.shadowRoot) {
+                    const inner = hit.shadowRoot.elementFromPoint(x, y);
+                    if (!inner || inner === hit) break;
+                    hit = inner;
+                }
                 const inside = (outer, inner) => {
                     for (let node = inner; node; node = node.parentNode || node.host) {
                         if (node === outer) return true;
@@ -204,10 +245,17 @@ impl Page {
                     return false;
                 };
                 if (inside(this, hit) || inside(hit, this)) return '';
-                const labels = this.labels ? [...this.labels] : [];
-                if (labels.some(label => inside(label, hit))) return '';
                 const element = hit.nodeType === 1 ? hit : hit.parentElement;
                 if (!element) return '';
+                // In the element's label a click works the element, unless
+                // it lands on a link or another control of its own there.
+                const labels = this.labels ? [...this.labels] : [];
+                if (labels.some(label => inside(label, hit))) {
+                    const control = element.closest(
+                        'a[href], button, input, select, textarea, [role=button], [role=link]');
+                    if (!control || control === this
+                        || !labels.some(label => inside(label, control))) return '';
+                }
                 const text = (element.innerText || element.getAttribute('aria-label') || '')
                     .trim().replace(/\\s+/g, ' ').slice(0, 80);
                 const name = element.tagName.toLowerCase()
@@ -296,19 +344,27 @@ impl Page {
         // it, once a bar that slides away as the page scrolls has gone.
         self.to_middle(node)?;
         let mut cover = None;
-        for _ in 0..UNCOVER_TRIES {
+        for tried in 0..UNCOVER_TRIES {
+            if tried > 0 {
+                thread::sleep(UNCOVER_WAIT);
+            }
             let at = self.middle_of(node)?;
             cover = self.cover_at(node, at)?;
             if cover.is_none() {
                 return Ok(at);
             }
-            thread::sleep(UNCOVER_WAIT);
         }
-        match cover {
-            Some(cover) if cover == OUTSIDE => Err(Trouble::Failed(
-                "Nothing was clicked: the element could not be brought into view.".into(),
-            )),
-            cover => Err(Trouble::Covered(cover.unwrap_or_default())),
+        Err(covered(cover.unwrap_or_default()))
+    }
+
+    /// Where an element [`Self::aim`] has found is now, with no waiting:
+    /// for right before the press, after the cursor's glide, when the page
+    /// may have moved it. Fails as `aim` would, without trying again.
+    pub fn aim_now(&self, node: i64) -> Result<(f64, f64), Trouble> {
+        let at = self.middle_of(node)?;
+        match self.cover_at(node, at)? {
+            None => Ok(at),
+            Some(cover) => Err(covered(cover)),
         }
     }
 
@@ -316,12 +372,18 @@ impl Page {
     fn to_middle(&self, node: i64) -> Result<(), Trouble> {
         let element = self.object_of(node)?;
         let function = "function() {
-            this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+            const element = this.nodeType === 1 ? this : this.parentElement;
+            if (!element) return;
+            element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
         }";
         self.run_on(&element, function, &[]).map(|_| ())
     }
 
-    /// Whether an element, or the form part it is in, is disabled.
+    /// Whether an element is disabled the way a browser keeps a click from
+    /// it: itself, or by a disabled fieldset. Not `aria-disabled`, which
+    /// pages put on buttons that do something when clicked anyway, such as
+    /// pointing at the choice still missing.
+    ///
     /// An element the page has taken out, as when it draws a part of a form
     /// again, is [`Trouble::Gone`]: its ref is stale, though the page is the
     /// same, and a new snapshot has the element that took its place.
@@ -330,9 +392,7 @@ impl Page {
         let function = "function() {
             if (!this.isConnected) return 'gone';
             const element = this.nodeType === 1 ? this : this.parentElement;
-            if (!element) return false;
-            if (element.matches(':disabled')) return true;
-            return !!element.closest('[aria-disabled=\"true\"]');
+            return !!element && element.matches(':disabled');
         }";
         match self.run_on(&element, function, &[])? {
             Value::String(gone) if gone == "gone" => Err(Trouble::Gone),
@@ -660,6 +720,16 @@ fn is_secret_field(node: &Value) -> bool {
 const UNCOVER_TRIES: usize = 5;
 const UNCOVER_WAIT: Duration = Duration::from_millis(120);
 
+/// Why an element could not be clicked, from what [`Page::cover_at`] found.
+fn covered(cover: String) -> Trouble {
+    match cover == OUTSIDE {
+        true => Trouble::Failed(
+            "Nothing was clicked: the element could not be brought into view.".into(),
+        ),
+        false => Trouble::Covered(cover),
+    }
+}
+
 /// What [`Page::cover_at`] says when the point is outside the view, which
 /// [`Page::aim`] treats as a cover: the element is brought to the middle.
 const OUTSIDE: &str = "outside the view";
@@ -853,11 +923,17 @@ mod tests {
 
     #[test]
     fn several_matches_are_all_kept_under_a_root_that_shows_nothing() {
+        let button = |id: &str, parent: &str, name: &str, backend: i64| {
+            json!({ "nodeId": id, "parentId": parent, "childIds": [], "backendDOMNodeId": backend,
+                    "role": { "value": "button" }, "name": { "value": name } })
+        };
         let nodes = vec![
-            json!({ "nodeId": "1", "childIds": ["2", "5"], "backendDOMNodeId": 10 }),
-            json!({ "nodeId": "2", "parentId": "1", "childIds": ["3"], "backendDOMNodeId": 20 }),
-            json!({ "nodeId": "3", "parentId": "2", "childIds": [], "backendDOMNodeId": 30 }),
-            json!({ "nodeId": "5", "parentId": "1", "childIds": [], "backendDOMNodeId": 50 }),
+            json!({ "nodeId": "1", "childIds": ["2", "5"], "backendDOMNodeId": 10,
+                    "role": { "value": "RootWebArea" } }),
+            json!({ "nodeId": "2", "parentId": "1", "childIds": ["3"], "backendDOMNodeId": 20,
+                    "role": { "value": "group" } }),
+            button("3", "2", "Night Sky", 30),
+            button("5", "1", "256GB", 50),
         ];
         // 30 is inside 20, so it is not shown twice.
         let part = under(&nodes, &[20, 50, 30]);
@@ -868,11 +944,19 @@ mod tests {
         assert_eq!(ids, [MATCHES_ROOT, "2", "3", "5"]);
         assert_eq!(part[0]["ignored"], true);
         assert_eq!(part[0]["childIds"], json!(["2", "5"]));
-        assert_eq!(part[1]["parentId"], MATCHES_ROOT);
-        assert_eq!(part[3]["parentId"], MATCHES_ROOT);
-        // What the agent is shown: both matches, and nothing for the root.
+        // What the agent is shown: both matches, once each, in the page's
+        // order, and nothing for the root.
         let snapshot = crate::agent::snapshot::build(&part, &HashSet::new(), Options::default());
-        assert!(!snapshot.text.contains(MATCHES_ROOT));
+        let text = &snapshot.text;
+        assert_eq!(text.matches("Night Sky").count(), 1, "{text}");
+        assert_eq!(text.matches("256GB").count(), 1, "{text}");
+        assert!(text.find("Night Sky") < text.find("256GB"), "{text}");
+        assert_eq!(snapshot.refs.len(), 2);
+        assert!(!text.contains(MATCHES_ROOT));
+        // A single match is the tree's root, with no made-up one.
+        let one = under(&nodes, &[50]);
+        assert_eq!(one.len(), 1);
+        assert!(one[0].get("parentId").is_none());
     }
 
     #[test]
