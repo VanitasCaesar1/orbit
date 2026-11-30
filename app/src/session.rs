@@ -183,6 +183,24 @@ pub fn reachable(bounds: &Rect, display: &Rect) -> bool {
     width >= MIN_VISIBLE.0 && height >= MIN_VISIBLE.1
 }
 
+/// `bounds` no larger than `screen`, and moved onto it where it hangs off:
+/// so a window opens whole on a display smaller than the one it was sized
+/// on, and clear of the Dock and the menu bar when `screen` is the part of
+/// the display they leave.
+pub fn fit(bounds: &Rect, screen: &Rect) -> Rect {
+    let width = bounds.width.min(screen.width);
+    let height = bounds.height.min(screen.height);
+    Rect {
+        x: bounds.x.min(screen.x + screen.width - width).max(screen.x),
+        y: bounds
+            .y
+            .min(screen.y + screen.height - height)
+            .max(screen.y),
+        width,
+        height,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosedTab {
     pub url: String,
@@ -263,7 +281,7 @@ fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-fn placement_to_json(placement: &Placement) -> Value {
+pub(crate) fn placement_to_json(placement: &Placement) -> Value {
     let bounds = &placement.bounds;
     json!({
         "x": bounds.x,
@@ -275,7 +293,7 @@ fn placement_to_json(placement: &Placement) -> Value {
     })
 }
 
-fn placement_from_json(value: &Value) -> Option<Placement> {
+pub(crate) fn placement_from_json(value: &Value) -> Option<Placement> {
     let bounds = Rect {
         x: number(value, "x")?,
         y: number(value, "y")?,
@@ -769,6 +787,35 @@ mod tests {
         assert!(!reachable(&at(2000., 100.), &SCREEN));
         assert!(!reachable(&at(100., -700.), &SCREEN));
         assert!(!reachable(&at(100., 880.), &SCREEN));
+    }
+
+    #[test]
+    fn a_window_that_fits_is_left_where_it_is() {
+        assert_eq!(fit(&at(100., 100.), &SCREEN), at(100., 100.));
+    }
+
+    #[test]
+    fn a_window_too_big_for_the_screen_shrinks_to_it() {
+        let big = Rect {
+            x: 0.,
+            y: 0.,
+            width: 2000.,
+            height: 1200.,
+        };
+        assert_eq!(fit(&big, &SCREEN), SCREEN);
+    }
+
+    #[test]
+    fn a_window_hanging_off_an_edge_is_moved_back_on() {
+        // Past the bottom right: moved up and left, its size kept.
+        assert_eq!(fit(&at(1000., 500.), &SCREEN), at(640., 300.));
+        // Above and left of a screen that starts below a menu bar.
+        let below_menu = Rect {
+            y: 25.,
+            height: 875.,
+            ..SCREEN
+        };
+        assert_eq!(fit(&at(-50., 0.), &below_menu), at(0., 25.));
     }
 
     #[test]

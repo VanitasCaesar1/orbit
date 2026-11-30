@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, rgba, size, svg, Animation, AnimationExt, AnyElement, Context, Entity,
-    FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Transformation, Window,
+    FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Task, Transformation,
+    Window,
 };
 use gpui_cef::Webview;
 
@@ -119,6 +120,8 @@ pub(super) struct AgentMark {
     /// Counts its showings and hidings, so each slides on its own.
     console_slides: u64,
     calls_scroll: ScrollHandle,
+    /// Saving where the window is, once it stops moving.
+    saving_place: Option<Task<()>>,
 }
 
 /// The agent wants into one of the person's spaces that asks first.
@@ -187,6 +190,25 @@ impl BrowserWindow {
         self.links.agent.is_some()
     }
 
+    /// Keeps where the person moves or sizes an agent's window, for the
+    /// next agent's to open there (`session::agent_place`). A drag sends
+    /// every step, so it is saved once the window has stopped a moment.
+    pub(super) fn watch_agent_place(window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_bounds(window, |this, window, cx| {
+            let placement = super::session::placement_of(window, cx);
+            let Some(agent) = this.links.agent.as_mut() else {
+                return;
+            };
+            agent.saving_place = Some(cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                crate::prefs::set_agent_window(&placement);
+            }));
+        })
+        .detach();
+    }
+
     /// Nothing of the person's shows in an agent's window: one space, with
     /// no pins and no favorites, in a color of its own.
     pub(super) fn become_agents(&mut self, name: String) {
@@ -205,6 +227,7 @@ impl BrowserWindow {
             shows_calls: crate::prefs::agent_console(),
             console_slides: 0,
             calls_scroll: ScrollHandle::new(),
+            saving_place: None,
         });
         self.spaces = vec![Space {
             id: crate::prefs::new_space_id(),

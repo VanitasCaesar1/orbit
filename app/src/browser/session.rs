@@ -273,6 +273,53 @@ pub fn restored_place(saved: &SavedWindow, cx: &App) -> Option<(WindowBounds, Di
     place_for(saved.placement?, cx)
 }
 
+/// Where an agent's window opens: where the person last left one, made to
+/// fit what its display shows now. The first time, or with that display
+/// gone, an ordinary window's size in the middle of the main display, made
+/// to fit there too: gpui would center it on the whole display, under the
+/// menu bar and the Dock, and off a small or scaled screen.
+pub fn agent_place(cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let visible = |display: DisplayId| {
+        cx.find_display(display)
+            .map(|display| rect(display.visible_bounds()))
+    };
+    let saved = crate::prefs::agent_window().and_then(|placement| place_for(placement, cx));
+    if let Some((bounds, display)) = saved {
+        let bounds = match (bounds, visible(display)) {
+            (WindowBounds::Windowed(bounds), Some(screen)) => {
+                WindowBounds::Windowed(bounds_of(crate::session::fit(&rect(bounds), &screen)))
+            }
+            (bounds, _) => bounds,
+        };
+        return (bounds, Some(display));
+    }
+    let (width, height) = AGENT_WINDOW;
+    let Some(display) = cx.primary_display() else {
+        let middle = Bounds::centered(None, gpui::size(px(width), px(height)), cx);
+        return (WindowBounds::Windowed(middle), None);
+    };
+    let screen = rect(display.visible_bounds());
+    let middle = crate::session::Rect {
+        x: screen.x + (screen.width - width) / 2.,
+        y: screen.y + (screen.height - height) / 2.,
+        width,
+        height,
+    };
+    let bounds = bounds_of(crate::session::fit(&middle, &screen));
+    (WindowBounds::Windowed(bounds), Some(display.id()))
+}
+
+/// An agent's window the first time, before the person has sized one: an
+/// ordinary window's size.
+const AGENT_WINDOW: (f32, f32) = (1280., 860.);
+
+fn bounds_of(rect: crate::session::Rect) -> Bounds<Pixels> {
+    Bounds::new(
+        gpui::point(px(rect.x), px(rect.y)),
+        gpui::size(px(rect.width), px(rect.height)),
+    )
+}
+
 /// Where a window that was at `placement` goes, with the same exceptions.
 pub(super) fn place_for(placement: Placement, cx: &App) -> Option<(WindowBounds, DisplayId)> {
     let display = cx.find_display(DisplayId::new(placement.display?))?;

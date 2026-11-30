@@ -144,7 +144,15 @@ fn window_options(start: &WindowStart, cx: &App) -> WindowOptions {
         .saved()
         .and_then(|saved| browser::restored_place(saved, cx));
     let display_id = place.map(|(_, display)| display).or(start.display());
-    let bounds = place.map_or_else(
+    // An agent's window opens where the person last left one, fitted to
+    // the screen (`browser::agent_place`).
+    let (bounds, display_id) = if start.is_agent() && start.bounds().is_none() {
+        let (bounds, display) = browser::agent_place(cx);
+        (Some(bounds), display)
+    } else {
+        (place.map(|(bounds, _)| bounds), display_id)
+    };
+    let bounds = bounds.map_or_else(
         || {
             WindowBounds::Windowed(
                 start
@@ -152,7 +160,7 @@ fn window_options(start: &WindowStart, cx: &App) -> WindowOptions {
                     .unwrap_or_else(|| Bounds::centered(None, size(px(1280.), px(860.)), cx)),
             )
         },
-        |(bounds, _)| bounds,
+        |bounds| bounds,
     );
     // A first run is a smaller window, in the middle of the screen. It is
     // held at that size once it is open (`begin_onboarding`): a window made

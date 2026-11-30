@@ -85,7 +85,8 @@ pub use onboarding::{
 pub use page_events::on_runtime_event;
 pub(crate) use pages::send_downloads_to_page;
 pub use session::{
-    finish_session, init, launch_links_opened, note_came_back, restore_asleep, restored_place,
+    agent_place, finish_session, init, launch_links_opened, note_came_back, restore_asleep,
+    restored_place,
 };
 
 /// Every space's id and name, in sidebar order.
@@ -940,6 +941,9 @@ impl BrowserWindow {
             this.watch_session(window, cx);
             Self::watch_shared_spaces(window, cx);
             Self::attach_extensions(window, cx);
+        }
+        if this.is_agent() {
+            Self::watch_agent_place(window, cx);
         }
         Self::watch_idle_tabs(cx);
         Self::watch_downloads(window, cx);

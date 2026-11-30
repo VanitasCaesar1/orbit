@@ -382,6 +382,21 @@ pub fn set_agent_console(shown: bool) {
     });
 }
 
+/// Where agents' windows open: where the person last left one, in any
+/// agent's window, as with the console.
+pub fn agent_window() -> Option<crate::session::Placement> {
+    read()
+        .get("agent_window")
+        .and_then(crate::session::placement_from_json)
+}
+
+pub fn set_agent_window(placement: &crate::session::Placement) {
+    edit("where agents' windows open", |prefs| {
+        let place = crate::session::placement_to_json(placement);
+        prefs.insert("agent_window".into(), place);
+    });
+}
+
 /// Whether links from other apps open in a little window rather than a tab.
 pub fn little_links() -> bool {
     read()
