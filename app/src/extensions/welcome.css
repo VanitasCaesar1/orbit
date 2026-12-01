@@ -12,9 +12,9 @@
   :root { --page: #0d0d0d; --sky: 0.42; }
 }
 html, body { height: 100%; }
+/* Only a window too short for a step scrolls, and then as a whole. */
+html { overflow: hidden auto; scrollbar-width: none; overscroll-behavior: none; }
 body {
-  /* Only a window too short for a step scrolls, and then as a whole. */
-  overflow: hidden auto; scrollbar-width: none;
   user-select: none;
   cursor: default;
   font-size: 14px;
@@ -51,14 +51,16 @@ body[data-step="done"] #planet { --x: 46vw; --s: 1.02; }
 main {
   position: relative;
   max-width: none; margin: 0;
-  height: 100%;
+  /* As tall as the window, and taller only when a step does not fit. A line
+     on its way in or out is cut at the edge, not something to scroll to. */
+  min-height: 100%; overflow: clip;
   padding: 60px clamp(36px, 5.2vw, 80px) 0;
   display: flex; flex-direction: column;
 }
 .rail, .step { width: min(560px, 47vw); min-width: min(420px, 100%); }
 .step {
   display: none;
-  flex: 1; min-height: 0; flex-direction: column;
+  flex: 1; flex-direction: column;
 }
 .step.on { display: flex; }
 /* The first is only a few words, and they sit in the middle. */
@@ -181,14 +183,22 @@ button.primary:focus-visible { outline-color: var(--dim); }
 kbd { flex: none; font: 12px -apple-system, BlinkMacSystemFont, sans-serif; color: var(--dim); background: var(--hover); border-radius: 6px; padding: 3px 7px; }
 .status { margin: 14px 2px 0; font-size: 13px; color: var(--dim); }
 .warnings { margin: 8px 0 0; padding-left: 18px; color: var(--dim); font-size: 12px; }
+.warnings li { overflow-wrap: anywhere; }
 /* How an import went. It can be long, a line for each thing left behind, so
-   it is what gives way and scrolls: the buttons under it stay in the window.
-   It keeps a few lines' height, and past that the window scrolls instead. */
+   it has the room that is left and scrolls in it: the buttons under it stay
+   in the window. It keeps a few lines' height, and past that the window
+   scrolls instead. */
 .outcome {
-  flex: 0 1 auto; min-height: 0; overflow-y: auto;
+  flex: 1 1 0; min-height: 0; overflow: hidden auto;
   scrollbar-width: thin; scrollbar-color: var(--stroke) transparent;
 }
 .outcome:has(> :not([hidden])) { min-height: 76px; }
+/* A gap that stays above it, so lines scrolled away do not touch what is
+   over them. */
+.outcome { margin-top: 10px; }
+.outcome > .status { margin-top: 4px; }
+/* Its lines come up as they are said. */
+.outcome > * { animation: rise 560ms var(--ease) both; }
 /* While there is more of it below, its last lines fade out. */
 .outcome::after {
   content: ""; display: block; position: sticky; bottom: 0;
@@ -212,6 +222,8 @@ body.leaving #planet { --s: 1.12; }
 @media (max-width: 860px) {
   .sky { -webkit-mask-image: none; mask-image: none; }
   #planet { --x: 44vw; opacity: calc(var(--sky) * 0.4); }
+  /* The planet is behind the words here, and the fade would paint over it. */
+  .outcome::after { display: none; }
 }
 @media (max-height: 640px) {
   :root { --foot: 28px; }
@@ -219,6 +231,6 @@ body.leaving #planet { --s: 1.12; }
   h1.big { font-size: 48px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .step.on > *, .step.out, .rail, .sky { animation-duration: 1ms; animation-delay: 0ms; }
+  .step.on > *, .outcome > *, .step.out, .rail, .sky { animation-duration: 1ms; animation-delay: 0ms; }
   #planet, body.leaving main, body.leaving .rail, body.leaving .sky { transition-duration: 1ms; }
 }

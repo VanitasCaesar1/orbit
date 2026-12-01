@@ -43,6 +43,8 @@ const show = (step) => {
   const arrive = () => {
     if (mine !== turn) return;
     for (const other of steps) other.classList.remove('on', 'out');
+    // A short window may have been scrolled down to the last step's buttons.
+    scrollTo(0, 0);
     step.classList.add('on');
     if (step.dataset.step === 'import' && !scanned) scan();
   };
