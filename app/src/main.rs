@@ -152,16 +152,13 @@ fn window_options(start: &WindowStart, cx: &App) -> WindowOptions {
     } else {
         (place.map(|(bounds, _)| bounds), display_id)
     };
-    let bounds = bounds.map_or_else(
-        || {
-            WindowBounds::Windowed(
-                start
-                    .bounds()
-                    .unwrap_or_else(|| Bounds::centered(None, size(px(1280.), px(860.)), cx)),
-            )
-        },
-        |bounds| bounds,
-    );
+    let bounds = bounds.unwrap_or_else(|| {
+        WindowBounds::Windowed(
+            start
+                .bounds()
+                .unwrap_or_else(|| Bounds::centered(None, size(px(1280.), px(860.)), cx)),
+        )
+    });
     // A first run is a smaller window, in the middle of the screen. It is
     // held at that size once it is open (`begin_onboarding`): a window made
     // unresizable from the start never shows its page.
