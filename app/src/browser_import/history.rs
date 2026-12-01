@@ -368,24 +368,29 @@ pub fn clear_within(profile: &str, span: Option<Duration>) {
     }
 }
 
-/// Forgets one page, in whichever profile it was visited.
-pub fn forget_url(url: &str) {
+/// Forgets one page in a profile. Another profile that visited it keeps its
+/// own.
+pub fn forget_url(profile: &str, url: &str) {
     let Some(path) = store_path().filter(|path| path.is_file()) else {
         return;
     };
-    if let Err(error) = forget_in(&path, url) {
+    if let Err(error) = forget_in(&path, profile, url) {
         log::warn!("could not forget a page: {error}");
     }
 }
 
-fn forget_in(path: &Path, url: &str) -> rusqlite::Result<()> {
+fn forget_in(path: &Path, profile: &str, url: &str) -> rusqlite::Result<()> {
     let store = open_store(path)?;
     let transaction = store.unchecked_transaction()?;
     transaction.execute(
-        "DELETE FROM visits WHERE page IN (SELECT id FROM pages WHERE url = ?1)",
-        [url],
+        "DELETE FROM visits
+         WHERE page IN (SELECT id FROM pages WHERE profile = ?1 AND url = ?2)",
+        params![profile, url],
     )?;
-    transaction.execute("DELETE FROM pages WHERE url = ?1", [url])?;
+    transaction.execute(
+        "DELETE FROM pages WHERE profile = ?1 AND url = ?2",
+        params![profile, url],
+    )?;
     transaction.commit()
 }
 
@@ -449,6 +454,35 @@ mod tests {
         assert!(search_in(&path, main, "", 5).unwrap().is_empty());
         assert_eq!(work_pages(), before);
         assert_eq!(count(&path, "visits"), 1);
+    }
+
+    #[test]
+    fn forgetting_a_page_keeps_the_other_profiles_visits_to_it() {
+        let main = crate::extensions::MAIN_PROFILE;
+        let scratch = Scratch::new("forget");
+        let path = scratch.0.join("store.sqlite");
+        let store = open_store(&path).unwrap();
+        store
+            .execute(
+                "INSERT INTO pages VALUES
+                    (1, ?1, 'https://shared.example/', 'Shared', 1, 0, 100),
+                    (2, ?1, 'https://kept.example/', 'Kept', 1, 0, 100),
+                    (3, 'profile-work', 'https://shared.example/', 'Shared', 1, 0, 200)",
+                [main],
+            )
+            .unwrap();
+        store
+            .execute_batch("INSERT INTO visits VALUES (1, 100, 0), (2, 100, 0), (3, 200, 0);")
+            .unwrap();
+        drop(store);
+        let work_pages = || search_in(&path, "profile-work", "", 5).unwrap();
+        let before = work_pages();
+        forget_in(&path, main, "https://shared.example/").unwrap();
+        let left = search_in(&path, main, "", 5).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].url, "https://kept.example/");
+        assert_eq!(work_pages(), before);
+        assert_eq!(count(&path, "visits"), 2);
     }
 
     struct Scratch(PathBuf);

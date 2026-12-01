@@ -382,9 +382,11 @@ impl History {
         }
         let address = Value::from(url);
         crate::browser::eval_in_core_of(profile, &format!("window.__orbitForget?.({address})"), cx);
-        let url = url.to_string();
-        cx.background_spawn(async move { crate::browser_import::history::forget_url(&url) })
-            .detach();
+        let (profile, url) = (profile.to_string(), url.to_string());
+        cx.background_spawn(
+            async move { crate::browser_import::history::forget_url(&profile, &url) },
+        )
+        .detach();
         cx.notify();
     }
 
