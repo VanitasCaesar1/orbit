@@ -151,12 +151,20 @@ impl Webview {
         false
     }
 
+    pub fn toggle_webkit_float(&self) -> bool {
+        false
+    }
+
     pub fn can_float_video(&self) -> bool {
         false
     }
 
     pub fn unfloat_video(&self) -> bool {
         false
+    }
+
+    pub fn video_floats(&self) -> Option<bool> {
+        None
     }
 
     pub fn hold_in_place(&self, _prefix: Option<String>) {}

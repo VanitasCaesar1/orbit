@@ -217,6 +217,91 @@ extern "C-unwind" fn create_web_view(
     std::ptr::null_mut()
 }
 
+/// The delegate's `userContentController:didReceiveScriptMessage:`: our
+/// scripts in the page list its icons (see [`super::webkit_icon`]) and say
+/// whether a video of it floats ([`FLOAT_SCRIPT`]). They post from a world
+/// of their own, which the page cannot reach, but what they say is read with
+/// care all the same.
+extern "C-unwind" fn script_message(
+    this: &AnyObject,
+    _: Sel,
+    _controller: *mut AnyObject,
+    message: *mut AnyObject,
+) {
+    // SAFETY: WebKit calls this with a live script message on the main
+    // thread. Every object read from it is checked for its class first.
+    unsafe {
+        let (Some(message), Some(page)) = (message.as_ref(), page_of(this)) else {
+            return;
+        };
+        let name = text_of(msg_send![message, name]);
+        let frame: *mut AnyObject = msg_send![message, frameInfo];
+        let main: Bool = match frame.as_ref() {
+            Some(frame) => msg_send![frame, isMainFrame],
+            None => Bool::NO,
+        };
+        if name.as_bytes() == FLOAT_HANDLER.to_bytes() {
+            // A yes or a no, whether a video of the page floats; or a few
+            // words on why one asked to did not.
+            let (Some(number), Some(string)) =
+                (AnyClass::get(c"NSNumber"), AnyClass::get(c"NSString"))
+            else {
+                return;
+            };
+            let body: *mut AnyObject = msg_send![message, body];
+            let Some(body) = body.as_ref() else {
+                return;
+            };
+            if !main.as_bool() {
+                return;
+            }
+            let is_number: Bool = msg_send![body, isKindOfClass: number];
+            let is_string: Bool = msg_send![body, isKindOfClass: string];
+            if is_number.as_bool() {
+                let floating: Bool = msg_send![body, boolValue];
+                page.set_webkit_floating(floating.as_bool());
+            } else if is_string.as_bool() {
+                let reason = text_of(body as *const AnyObject as *mut AnyObject);
+                let reason = float_reason(&reason);
+                let url = page.url();
+                let host = url.split_once("://").map_or("", |(_, rest)| {
+                    rest.split(['/', '?', '#']).next().unwrap_or("")
+                });
+                log::info!("webkit float refused on {host}: {reason}");
+            }
+            return;
+        }
+        if name.as_bytes() != super::webkit_icon::HANDLER.to_bytes() {
+            return;
+        }
+        let (Some(array), Some(string)) = (AnyClass::get(c"NSArray"), AnyClass::get(c"NSString"))
+        else {
+            return;
+        };
+        let body: *mut AnyObject = msg_send![message, body];
+        let Some(body) = body.as_ref() else {
+            return;
+        };
+        let is_array: Bool = msg_send![body, isKindOfClass: array];
+        if !main.as_bool() || !is_array.as_bool() {
+            return;
+        }
+        let count: usize = msg_send![body, count];
+        let mut urls = Vec::new();
+        for index in 0..count.min(16) {
+            let item: *mut AnyObject = msg_send![body, objectAtIndex: index];
+            let Some(item) = item.as_ref() else {
+                continue;
+            };
+            let is_string: Bool = msg_send![item, isKindOfClass: string];
+            if is_string.as_bool() {
+                urls.push(text_of(item as *const AnyObject as *mut AnyObject));
+            }
+        }
+        super::webkit_icon::listed(&page, urls);
+    }
+}
+
 fn delegate_class() -> Option<&'static AnyClass> {
     static CLASS: std::sync::OnceLock<Option<&'static AnyClass>> = std::sync::OnceLock::new();
     *CLASS.get_or_init(|| {
@@ -227,9 +312,129 @@ fn delegate_class() -> Option<&'static AnyClass> {
                 sel!(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:),
                 create_web_view as extern "C-unwind" fn(_, _, _, _, _, _) -> _,
             );
+            builder.add_method(
+                sel!(userContentController:didReceiveScriptMessage:),
+                script_message as extern "C-unwind" fn(_, _, _, _),
+            );
+        }
+        if let Some(protocol) = objc2::runtime::AnyProtocol::get(c"WKScriptMessageHandler") {
+            builder.add_protocol(protocol);
         }
         Some(builder.register())
     })
+}
+
+/// The world our scripts run in: WebKit's for an application's own scripts,
+/// apart from the page's (macOS 11 and later).
+fn our_world() -> Option<&'static AnyObject> {
+    // SAFETY: a class message with no arguments; the world lives as long as
+    // the process.
+    unsafe {
+        let world: *mut AnyObject =
+            msg_send![AnyClass::get(c"WKContentWorld")?, defaultClientWorld];
+        world.as_ref()
+    }
+}
+
+/// The name the float script posts to, in its own world.
+const FLOAT_HANDLER: &CStr = c"orbitFloat";
+/// The most of a reason a float did not happen that is kept.
+const MAX_FLOAT_REASON: usize = 200;
+
+/// A reason the float scripts gave, kept short and on one line: it is the
+/// page's doing in part (an error's message), so it is not trusted.
+fn float_reason(reason: &str) -> String {
+    reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_FLOAT_REASON)
+        .collect()
+}
+
+/// Says whether a video of the page floats, at the start and whenever that
+/// changes. It runs in our own world, where the page can neither post to the
+/// handler nor change what `document` and the videos answer, and it reports
+/// what it sees rather than what any event claims.
+const FLOAT_SCRIPT: &CStr = cr#"(() => {
+  let last = null;
+  const post = () => {
+    const floating = !!document.pictureInPictureElement ||
+      [...document.querySelectorAll('video')]
+        .some(video => video.webkitPresentationMode === 'picture-in-picture');
+    if (floating === last) return;
+    last = floating;
+    window.webkit.messageHandlers.orbitFloat.postMessage(floating);
+  };
+  for (const type of ['enterpictureinpicture', 'leavepictureinpicture',
+                      'webkitpresentationmodechanged']) {
+    document.addEventListener(type, () => setTimeout(post, 0), true);
+  }
+  // Back from the back/forward cache: say it again, whatever was said last.
+  addEventListener('pageshow', event => {
+    if (event.persisted) last = null;
+    post();
+  });
+  post();
+})()"#;
+
+/// The scripts of ours each page gets, with the handler each posts to and
+/// when it starts.
+const AT_DOCUMENT_START: isize = 0;
+const AT_DOCUMENT_END: isize = 1;
+fn our_scripts() -> [(&'static CStr, &'static CStr, isize); 2] {
+    [
+        (
+            super::webkit_icon::HANDLER,
+            super::webkit_icon::SCRIPT,
+            AT_DOCUMENT_END,
+        ),
+        (FLOAT_HANDLER, FLOAT_SCRIPT, AT_DOCUMENT_START),
+    ]
+}
+
+/// Puts our scripts into `configuration`, each posting to `delegate` from a
+/// world the page cannot reach.
+///
+/// # Safety
+/// `configuration` is a live `WKWebViewConfiguration`, and `delegate` a live
+/// instance of [`delegate_class`].
+unsafe fn listen(configuration: &AnyObject, delegate: *mut AnyObject) {
+    let (Some(world), Some(delegate)) = (our_world(), delegate.as_ref()) else {
+        return;
+    };
+    let controller: *mut AnyObject = msg_send![configuration, userContentController];
+    let (Some(controller), Some(class)) = (controller.as_ref(), AnyClass::get(c"WKUserScript"))
+    else {
+        return;
+    };
+    for (handler, source, when) in our_scripts() {
+        let Some(name) = ns_string(&String::from_utf8_lossy(handler.to_bytes())) else {
+            continue;
+        };
+        let source: *mut AnyObject = msg_send![
+            AnyClass::get(c"NSString").expect("Foundation is linked"),
+            stringWithUTF8String: source.as_ptr()
+        ];
+        let script: *mut AnyObject = msg_send![class, alloc];
+        let script: *mut AnyObject = msg_send![
+            script,
+            initWithSource: source,
+            injectionTime: when,
+            forMainFrameOnly: Bool::YES,
+            inContentWorld: world
+        ];
+        let Some(script) = script.as_ref() else {
+            continue;
+        };
+        let _: () = msg_send![controller, addUserScript: script];
+        let _: () = msg_send![script, release];
+        let _: () = msg_send![
+            controller,
+            addScriptMessageHandler: delegate,
+            contentWorld: world,
+            name: name
+        ];
+    }
 }
 
 /// What a page is showing and can do, as WebKit has it now.
@@ -281,7 +486,21 @@ impl WebKitPage {
                 if can.as_bool() {
                     let _: () = msg_send![preferences, setElementFullscreenEnabled: Bool::YES];
                 }
+                // Picture in Picture, which WebKit leaves off in apps on the
+                // Mac: without it no video can float, and a page is told the
+                // mode is not supported. This one is WebKit's private setting
+                // (Safari's is on), so only where it is to be had.
+                let can: Bool = msg_send![
+                    preferences,
+                    respondsToSelector: sel!(_setAllowsPictureInPictureMediaPlayback:)
+                ];
+                if can.as_bool() {
+                    let _: () =
+                        msg_send![preferences, _setAllowsPictureInPictureMediaPlayback: Bool::YES];
+                }
             }
+            let delegate: *mut AnyObject = msg_send![delegate_class()?, new];
+            listen(configuration_ref, delegate);
             let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(size.0, size.1));
             let view: *mut AnyObject = msg_send![view_class()?, alloc];
             let view: *mut AnyObject =
@@ -290,7 +509,6 @@ impl WebKitPage {
             let view_ref = view.as_ref()?;
             let _: () = msg_send![view_ref, setAllowsBackForwardNavigationGestures: Bool::YES];
             let _: () = msg_send![view_ref, setAllowsMagnification: Bool::YES];
-            let delegate: *mut AnyObject = msg_send![delegate_class()?, new];
             let _: () = msg_send![view_ref, setUIDelegate: delegate];
             PAGES.with_borrow_mut(|pages| {
                 pages.insert(view as usize, Rc::downgrade(page));
@@ -393,6 +611,46 @@ impl WebKitPage {
         }
     }
 
+    /// Runs a script in our own world, as the user's gesture: the page's
+    /// scripts cannot see it or change what it calls (a page can replace
+    /// `requestPictureInPicture` for its own world only). Where WebKit has no
+    /// worlds (before macOS 11), in the page's.
+    pub(crate) fn eval_in_our_world(&self, script: &str) {
+        let Some(world) = our_world() else {
+            return self.eval(script);
+        };
+        let selector = sel!(evaluateJavaScript:inFrame:inContentWorld:completionHandler:);
+        // SAFETY: as above.
+        let responds: Bool = unsafe { msg_send![self.view(), respondsToSelector: selector] };
+        if !responds.as_bool() {
+            return self.eval(script);
+        }
+        let Some(script) = ns_string(script) else {
+            return;
+        };
+        // SAFETY: as in `eval`, with the signature WebKit declares: no frame
+        // is the main frame, and no completion handler is allowed.
+        unsafe {
+            let send: unsafe extern "C-unwind" fn() = objc2::ffi::objc_msgSend;
+            let send: unsafe extern "C-unwind" fn(
+                *mut AnyObject,
+                Sel,
+                *mut AnyObject,
+                *mut AnyObject,
+                *const AnyObject,
+                *mut c_void,
+            ) = std::mem::transmute(send);
+            send(
+                self.view,
+                selector,
+                script,
+                std::ptr::null_mut(),
+                world,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
     pub(crate) fn set_magnification(&self, factor: f64) {
         // SAFETY: as above.
         unsafe {
@@ -429,16 +687,66 @@ impl WebKitPage {
     /// Stops the page and lets the view and its delegate go. The view has
     /// been taken out of the window by then (`NativeView::dispose`).
     pub(crate) fn dispose(self) {
-        PAGES.with_borrow_mut(|pages| {
+        let page = PAGES.with_borrow_mut(|pages| {
             pages.remove(&(self.view as usize));
-            pages.remove(&(self.delegate as usize));
+            pages.remove(&(self.delegate as usize))
         });
+        if let Some(page) = page.and_then(|page| page.upgrade()) {
+            super::webkit_icon::forget(&page);
+        }
         // SAFETY: the last use of both; `create` owns a reference to each.
         unsafe {
             let _: () = msg_send![self.view(), stopLoading];
+            // The page's scripts hold on to the delegate: let it go.
+            let configuration: *mut AnyObject = msg_send![self.view(), configuration];
+            if let (Some(configuration), Some(world)) = (configuration.as_ref(), our_world()) {
+                let controller: *mut AnyObject = msg_send![configuration, userContentController];
+                if let Some(controller) = controller.as_ref() {
+                    for (handler, _, _) in our_scripts() {
+                        let Some(name) = ns_string(&String::from_utf8_lossy(handler.to_bytes()))
+                        else {
+                            continue;
+                        };
+                        let _: () = msg_send![
+                            controller,
+                            removeScriptMessageHandlerForName: name,
+                            contentWorld: world
+                        ];
+                    }
+                }
+            }
             let _: () = msg_send![self.view(), setUIDelegate: std::ptr::null_mut::<AnyObject>()];
             let _: () = msg_send![self.view, release];
             let _: () = msg_send![self.delegate, release];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_is_kept_short_and_on_one_line() {
+        assert_eq!(
+            float_reason("NotAllowedError: no\ngesture"),
+            "NotAllowedError: no gesture"
+        );
+        assert_eq!(
+            float_reason(&"x".repeat(1000)).chars().count(),
+            MAX_FLOAT_REASON
+        );
+    }
+
+    #[test]
+    fn the_float_scripts_say_why_and_run_as_one() {
+        for script in [
+            super::super::float::WEBKIT_FLOAT,
+            super::super::float::WEBKIT_TOGGLE,
+        ] {
+            assert!(script.starts_with("(() => {") && script.ends_with("})()"));
+            assert!(script.contains("removeAttribute('disablepictureinpicture')"));
+            assert!(script.contains("why("));
         }
     }
 }

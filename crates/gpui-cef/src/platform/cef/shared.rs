@@ -198,13 +198,24 @@ pub(crate) struct Shared {
     pending_shortcuts: RefCell<Vec<gpui::Keystroke>>,
     /// The page's view when it is WebKit's and not Chromium's.
     webkit: Cell<Option<super::webkit::WebKitPage>>,
+    /// Whether a video of the WebKit page floats, as the page's float script
+    /// last said.
+    webkit_floating: Cell<bool>,
+    /// When the WebKit page was last asked to float a video, until it does
+    /// or is asked to put it back.
+    webkit_float_asked: Cell<Option<std::time::Instant>>,
     /// Windowed mode: a click moved the keyboard into the page.
     page_got_focus: Cell<bool>,
+    /// This page's own number, never given to another: see [`Self::page_id`].
+    page_id: u64,
 }
 
 impl Shared {
     pub(crate) fn new(url: String) -> Rc<Self> {
+        static NEXT_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let page_id = NEXT_PAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Rc::new(Self {
+            page_id,
             bounds: Cell::new(Bounds::default()),
             held_size: Cell::new(None),
             overlay: Cell::new(None),
@@ -249,6 +260,8 @@ impl Shared {
             copier: RefCell::new(None),
             native_view: Cell::new(None),
             webkit: Cell::new(None),
+            webkit_floating: Cell::new(false),
+            webkit_float_asked: Cell::new(None),
             native_frame_dirty: Cell::new(false),
             native_hidden: Cell::new(None),
             native_keyboard: Cell::new(None),
@@ -321,6 +334,13 @@ impl Shared {
     }
 
     /// The browser's id, or zero before it exists.
+    /// A number for this page alone, for work that outlives it (a download
+    /// under way, say) to find it by. Unlike its address, which the next
+    /// page may be given, no other page ever has it.
+    pub(crate) fn page_id(&self) -> u64 {
+        self.page_id
+    }
+
     pub(crate) fn browser_id(&self) -> i32 {
         self.browser
             .borrow()
@@ -918,6 +938,11 @@ impl Shared {
         ticket
     }
 
+    /// The ticket of the latest download.
+    pub(crate) fn current_favicon_request(&self) -> u64 {
+        self.favicon_request.get()
+    }
+
     /// Stores a downloaded icon, unless a newer download has started since.
     pub(crate) fn set_favicon(&self, ticket: u64, icon: Option<Arc<RenderImage>>) {
         if ticket != self.favicon_request.get() {
@@ -1049,6 +1074,7 @@ impl Shared {
         if now.url != *self.url.borrow() && !now.url.is_empty() {
             self.set_url(now.url);
         }
+        super::webkit_icon::follow(self, &self.url.borrow().clone());
         let before = (
             self.is_loading.get(),
             self.can_go_back.get(),
@@ -1057,6 +1083,28 @@ impl Shared {
         if before != (now.loading, now.can_go_back, now.can_go_forward) {
             self.set_load_state(now.loading, now.can_go_back, now.can_go_forward);
         }
+    }
+
+    /// What the WebKit page's float script says.
+    pub(crate) fn set_webkit_floating(&self, floating: bool) {
+        if floating {
+            self.webkit_float_asked.set(None);
+        }
+        self.webkit_floating.set(floating);
+    }
+
+    pub(crate) fn webkit_floating(&self) -> bool {
+        self.webkit_floating.get()
+    }
+
+    /// The WebKit page was asked to float a video (`Some`), or to put it
+    /// back (`None`).
+    pub(crate) fn set_webkit_float_asked(&self, at: Option<std::time::Instant>) {
+        self.webkit_float_asked.set(at);
+    }
+
+    pub(crate) fn webkit_float_asked(&self) -> Option<std::time::Instant> {
+        self.webkit_float_asked.get()
     }
 
     pub(crate) fn mark_dirty(&self) {

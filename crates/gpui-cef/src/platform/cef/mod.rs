@@ -27,6 +27,7 @@ mod pump;
 mod shared;
 mod swipe;
 mod webkit;
+mod webkit_icon;
 
 use std::{
     cell::{Cell, RefCell},
@@ -687,6 +688,10 @@ pub(crate) fn popup_created(shared: &Rc<Shared>, browser: &mut Browser) {
     }
 }
 
+/// How long a WebKit page asked to float a video has to bring it up before
+/// it counts as not floating.
+const WEBKIT_FLOAT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A webview, as a gpui entity.
 ///
 /// Build it with
@@ -1156,8 +1161,15 @@ impl Webview {
     /// The page is left free to act on that click for a few seconds, the same
     /// as after a real one: it could open a window. So this is for a moment
     /// the user chose, not for whenever a page would like one.
+    ///
+    /// WebKit runs every script it is handed this way already.
     pub fn eval_as_user(&self, script: &str) {
         use cef::ImplDictionaryValue as _;
+        // In our own world, where the page cannot change what the script
+        // calls, and still as the user's gesture.
+        if let Some(page) = self.shared.webkit() {
+            return page.eval_in_our_world(script);
+        }
         let (Some(host), Some(mut params)) = (self.host(), cef::dictionary_value_create()) else {
             return;
         };
@@ -1381,18 +1393,66 @@ impl Webview {
 
     /// Floats the page's playing video, as the browser's own media controls
     /// would: see [`crate::floats_videos`]. Says whether there was one.
+    ///
+    /// A WebKit page is asked, and floats a video only if one plays with its
+    /// sound on: this says it was asked. Whether a video came up shows in
+    /// [`Self::video_floats`] a moment later.
     pub fn float_video(&self) -> bool {
+        if let Some(page) = self.shared.webkit() {
+            self.shared
+                .set_webkit_float_asked(Some(std::time::Instant::now()));
+            page.eval_in_our_world(float::WEBKIT_FLOAT);
+            return true;
+        }
         float::float(self.shared.browser_id())
     }
 
+    /// The Picture in Picture command on a WebKit page: puts back what of
+    /// it floats, or floats its video, in a world of Orbit's own that the
+    /// page's scripts cannot reach. Says whether it was a WebKit page; a
+    /// Chromium one is left to the caller.
+    pub fn toggle_webkit_float(&self) -> bool {
+        let Some(page) = self.shared.webkit() else {
+            return false;
+        };
+        page.eval_in_our_world(float::WEBKIT_TOGGLE);
+        true
+    }
+
     /// Whether the page has a video [`Self::float_video`] would float now.
+    /// A WebKit page cannot say without being asked: it says yes.
     pub fn can_float_video(&self) -> bool {
+        if self.shared.webkit().is_some() {
+            return true;
+        }
         float::can_float(self.shared.browser_id())
     }
 
     /// Puts back whatever of the page is floating. Says whether anything was.
+    ///
+    /// For a WebKit page, only what [`Self::float_video`] floated goes back,
+    /// also one still on its way up, and this says whether nothing of the
+    /// page floats now: no while it is still up, so asking again in a moment
+    /// tells when it is down.
     pub fn unfloat_video(&self) -> bool {
+        if let Some(page) = self.shared.webkit() {
+            self.shared.set_webkit_float_asked(None);
+            page.eval_in_our_world(float::WEBKIT_UNFLOAT);
+            return !self.shared.webkit_floating();
+        }
         float::unfloat(self.shared.browser_id())
+    }
+
+    /// Whether a video of the page floats, or is on its way up: for a WebKit
+    /// page, which says so itself. `None` for a Chromium page, which floats
+    /// through the browser and is not followed here.
+    pub fn video_floats(&self) -> Option<bool> {
+        self.shared.webkit()?;
+        let asked = self
+            .shared
+            .webkit_float_asked()
+            .is_some_and(|at| at.elapsed() < WEBKIT_FLOAT_WAIT);
+        Some(self.shared.webkit_floating() || asked)
     }
 
     /// Holds the page where it is: its main frame goes nowhere but to the

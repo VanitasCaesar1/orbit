@@ -161,7 +161,11 @@ impl BrowserWindow {
             match event {
                 WebviewEvent::Message(message) => {
                     if let Some(report) = parse_report(message) {
+                        let was_audible = this.page_ui.audio.is_audible(tab_id);
                         if this.page_ui.audio.report(tab_id, report) {
+                            if !was_audible && this.page_ui.audio.is_audible(tab_id) {
+                                this.allow_float_of(tab_id, cx);
+                            }
                             cx.notify();
                         }
                     }

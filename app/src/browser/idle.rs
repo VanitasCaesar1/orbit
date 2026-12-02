@@ -131,7 +131,7 @@ impl BrowserWindow {
                 // A floating video is being watched, wherever its page is.
                 in_use: self.shows_tab(tab.id)
                     || self.dragging_tab == Some(tab.id)
-                    || self.floated.contains(&tab.id),
+                    || self.keeps_floating(tab.id, cx),
                 loaded: tab.webview.is_some(),
                 in_call: tab
                     .webview

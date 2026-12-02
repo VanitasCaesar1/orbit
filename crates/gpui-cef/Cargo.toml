@@ -29,6 +29,9 @@ metal = "0.33"
 foreign-types = "0.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["alloc", "std", "objc2-core-foundation", "NSGeometry"] }
 raw-window-handle = "0.6"
+# Fetches the icons of WebKit pages, which WebKit does not do for us.
+ureq = "2"
+url = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wry = "0.56"

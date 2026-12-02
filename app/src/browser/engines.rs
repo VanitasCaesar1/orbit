@@ -137,6 +137,9 @@ fn domain_of(site: &str) -> &str {
 fn is_streaming(host: &str, path: &str) -> bool {
     STREAMING_SITES.iter().any(|site| is_under(host, site))
         || (is_amazon_shop(host) && path_is_in(path, AMAZON_VIDEO))
+        // Dev tool: ORBIT_DEV_WEBKIT=<host> opens that host in WebKit too,
+        // for a test page. A signed release reads no such setting.
+        || crate::dev::var("ORBIT_DEV_WEBKIT").is_ok_and(|test| test == host)
 }
 
 /// Whether an address is somewhere a sign-in to a streaming site goes.

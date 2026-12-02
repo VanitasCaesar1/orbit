@@ -2724,6 +2724,8 @@ dependencies = [
  "parking_lot",
  "raw-window-handle",
  "serde_json",
+ "ureq 2.12.1",
+ "url",
  "windows 0.62.2",
  "wry",
 ]
