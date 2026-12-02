@@ -30,6 +30,7 @@ mod login_item;
 mod move_to_applications;
 mod notifications;
 mod page_channel;
+mod pip_window;
 mod prefs;
 mod reader;
 mod restore;
@@ -74,7 +75,6 @@ impl Global for Engine {}
 fn open_window(start: WindowStart, cx: &mut App) -> Option<WindowHandle<BrowserWindow>> {
     let options = window_options(&start, cx);
     let opened = cx.open_window(options, |window, cx| {
-        window.on_window_should_close(cx, ask_before_closing_the_last);
         cx.new(|cx| BrowserWindow::new(start, window, cx))
     });
     match opened {
@@ -83,38 +83,6 @@ fn open_window(start: WindowStart, cx: &mut App) -> Option<WindowHandle<BrowserW
             log::error!("could not open a window: {error}");
             None
         }
-    }
-}
-
-/// Closing the last window quits, which cuts off what is downloading: so it
-/// asks first, as Quit does, while the window is still there to ask in. Says
-/// whether the window can close now.
-///
-/// Every window that can be the last one open asks: the browser's, Settings
-/// and a little window. With none of them left there is nobody to ask.
-fn ask_before_closing_the_last(window: &mut gpui::Window, cx: &mut App) -> bool {
-    let running = downloads::Downloads::global(cx).read(cx).list().running();
-    if running == 0 || cx.windows().len() > 1 {
-        return true;
-    }
-    let answer = ask_about_downloads(window, running, cx);
-    cx.spawn(async move |cx| {
-        if answer.await == Ok(1) {
-            cx.update(|cx| {
-                browser::finish_session(cx);
-                cx.quit();
-            });
-        }
-    })
-    .detach();
-    false
-}
-
-/// Closes `window` the way its close button does: the last one asks first
-/// while something is downloading.
-fn close_window(window: &mut gpui::Window, cx: &mut App) {
-    if ask_before_closing_the_last(window, cx) {
-        window.remove_window();
     }
 }
 
@@ -246,7 +214,6 @@ fn open_waiting(
     cx: &mut App,
 ) -> Option<WindowHandle<BrowserWindow>> {
     let opened = ahead.update(cx, |this, window, cx| {
-        window.on_window_should_close(cx, ask_before_closing_the_last);
         this.open(start, window, cx);
         // The cover goes once the browser has drawn itself under it: taken
         // away now, the window would be bare for the frame in between.
@@ -521,12 +488,17 @@ fn finish_launch(
     cx.set_menus(actions::menus(&[]));
     cx.set_dock_menu(actions::dock_menu());
     app_icon::apply(&settings::current().app_icon);
+    pip_window::watch();
     // Not while a first run has the browser to itself.
+    // With none open, the window that was closed last comes back.
     cx.on_action(|_: &NewWindow, cx| {
         if !browser::onboarding_under_way() {
-            open_window(WindowStart::home(), cx);
+            browser::open_or_bring_back(Vec::new(), cx);
         }
     });
+    // A window takes these itself. They get here with none to take them.
+    cx.on_action(|_: &NewTab, cx| bring_a_window_back(cx));
+    cx.on_action(|_: &ReopenClosedTab, cx| bring_a_window_back(cx));
     cx.on_action(|_: &NewPrivateWindow, cx| match WindowStart::private() {
         _ if browser::onboarding_under_way() => {}
         Some(start) => {
@@ -554,15 +526,9 @@ fn finish_launch(
         async {}
     })
     .detach();
-    // Like Arc, closing the last window quits. A window asks first while
-    // something is downloading (`ask_before_closing_the_last`); one that
-    // closed regardless still goes through the same way out.
-    cx.on_window_closed(|cx, _| {
-        if cx.windows().is_empty() {
-            quit_unless_downloading(cx);
-        }
-    })
-    .detach();
+    // Closing the last window does not quit, as on any Mac app that can
+    // have several: the browser stays in the Dock, downloads go on, and the
+    // window comes back as it was (`browser::open_or_bring_back`).
 
     startup_mark("set up, opening windows");
     open_first_windows(first, arrivals, cx);
@@ -575,13 +541,30 @@ fn finish_launch(
     }
 }
 
+/// Opens a window if the browser has none of its own open, the one that was
+/// closed last if it was left running since.
+fn bring_a_window_back(cx: &mut App) {
+    if cx.has_global::<Engine>() && !browser::onboarding_under_way() && !browser::has_window(cx) {
+        browser::open_or_bring_back(Vec::new(), cx);
+        cx.activate(true);
+    }
+}
+
 /// Asks whether to quit while downloads are still going. None when there is
-/// nothing to ask: no downloads, or no window left to ask in. Quit is answer
-/// 1, as in [`ask_about_downloads`].
+/// nothing to ask: no downloads, or no window would open to ask in. Quit is
+/// answer 1, as in [`ask_about_downloads`].
 fn ask_to_quit(cx: &mut App) -> Option<futures::channel::oneshot::Receiver<usize>> {
     let running = downloads::Downloads::global(cx).read(cx).list().running();
-    let window = cx.active_window().or_else(|| cx.windows().first().copied());
-    window.filter(|_| running > 0).and_then(|window| {
+    if running == 0 {
+        return None;
+    }
+    // Downloads go on with every window closed, and then one comes back to
+    // ask in.
+    let window = cx
+        .active_window()
+        .or_else(|| cx.windows().first().copied())
+        .or_else(|| browser::open_or_bring_back(Vec::new(), cx).map(Into::into));
+    window.and_then(|window| {
         window
             .update(cx, |_, window, cx| ask_about_downloads(window, running, cx))
             .ok()
@@ -594,8 +577,7 @@ fn quit_now(cx: &mut App) {
     cx.quit();
 }
 
-/// Quits, after asking if downloads are still going. With no window left
-/// to ask in, it quits.
+/// Quits, after asking if downloads are still going.
 fn quit_unless_downloading(cx: &mut App) {
     let Some(answer) = ask_to_quit(cx) else {
         quit_now(cx);
@@ -695,12 +677,13 @@ fn main() {
     // moment the closure returns, taking the process with it.
     let cef = runtime.clone();
     let arrivals = Arrivals::default();
-    listening_for_urls(gpui_platform::application(), arrivals.clone())
-        .with_assets(Assets)
-        .run(move |cx| {
-            // 2. Inside gpui's run loop: the windows, and then the engine.
-            guarded(|| launch(&cef, &arrivals, cx));
-        });
+    let application = listening_for_urls(gpui_platform::application(), arrivals.clone());
+    // A click on the Dock icon with no window showing.
+    application.on_reopen(bring_a_window_back);
+    application.with_assets(Assets).run(move |cx| {
+        // 2. Inside gpui's run loop: the windows, and then the engine.
+        guarded(|| launch(&cef, &arrivals, cx));
+    });
 
     // 3. run() returned, so the message loop is done: shut CEF down.
     runtime.shutdown();

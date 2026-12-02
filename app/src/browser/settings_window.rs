@@ -74,8 +74,6 @@ pub(super) fn show(url: String, around: Option<(Bounds<Pixels>, Option<DisplayId
         ..Default::default()
     };
     let opened = cx.open_window(options, move |window, cx| {
-        // Settings can be the last window open, and closing that one quits.
-        window.on_window_should_close(cx, crate::ask_before_closing_the_last);
         let options = gpui_cef::WebviewOptions {
             corner_radius: 0.,
             ..BrowserWindow::page_options(&url)
@@ -139,7 +137,7 @@ impl SettingsWindow {
                 let url = url.clone();
                 cx.defer(move |cx| open_in_browser(url, cx));
             }
-            WebviewEvent::CloseRequested => crate::close_window(window, cx),
+            WebviewEvent::CloseRequested => window.remove_window(),
             _ => {}
         }
     }
@@ -149,10 +147,10 @@ impl SettingsWindow {
     }
 }
 
-/// Opens an address as a tab of the browser window in front, or in a new
-/// window if there is none.
+/// Opens an address as a tab of the browser window in front, of the one that
+/// was closed last if none is open, or else in a new window.
 fn open_in_browser(url: String, cx: &mut App) {
-    let Some(browser) = frontmost_window(cx) else {
+    let Some(browser) = frontmost_window(cx).or_else(|| super::links::bring_back(cx)) else {
         crate::open_window(WindowStart::urls(vec![url]), cx);
         return;
     };
@@ -185,7 +183,7 @@ impl Render for SettingsWindow {
             .flex_col()
             .bg(rgb(surface))
             .text_color(rgba(colors().text))
-            .on_action(cx.listener(|_, _: &CloseTab, window, cx| crate::close_window(window, cx)))
+            .on_action(cx.listener(|_, _: &CloseTab, window, _| window.remove_window()))
             .on_action(cx.listener(|this, _: &Reload, _, cx| this.page.read(cx).reload()))
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.edit(EditCommand::Undo, cx)))
             .on_action(cx.listener(|this, _: &Redo, _, cx| this.edit(EditCommand::Redo, cx)))

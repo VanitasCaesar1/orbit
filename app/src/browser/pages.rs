@@ -72,10 +72,13 @@ fn front_window(cx: &App) -> Option<WindowHandle<BrowserWindow>> {
         .active_window()
         .and_then(|window| window.downcast::<BrowserWindow>());
     // With another app in front no window is active: the one on top then.
+    // macOS can go on listing a window for a while after it has closed.
     active.or_else(|| {
         let front_first = cx.window_stack().unwrap_or_else(|| cx.windows());
-        let mut browsers = front_first.into_iter();
-        browsers.find_map(|window| window.downcast::<BrowserWindow>())
+        let mut browsers = front_first
+            .into_iter()
+            .filter_map(|window| window.downcast());
+        browsers.find(|window: &WindowHandle<BrowserWindow>| window.read(cx).is_ok())
     })
 }
 
@@ -272,6 +275,26 @@ fn on_page_request(request: &Value, cx: &mut App) {
         // name. No page of the browser's sends this.
         ("dev", "command") if crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some() => {
             run_command(request["name"].as_str().unwrap_or_default(), cx)
+        }
+        // Every window closed as its close button would, the one with a tab
+        // at `last` after the others: the one left behind to come back.
+        ("dev", "close-windows") if crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some() => {
+            let last = request["last"].as_str().unwrap_or_default();
+            let has_it = |window: &gpui::AnyWindowHandle| {
+                let window = window.downcast::<BrowserWindow>();
+                window
+                    .and_then(|window| window.read(cx).ok())
+                    .is_some_and(|window| {
+                        !window.is_private() && window.all_tabs().any(|tab| tab.url(cx) == last)
+                    })
+            };
+            let mut windows = cx.windows();
+            windows.sort_by_key(has_it);
+            for handle in windows {
+                handle
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            }
         }
         // A tab in the window in front, with no page having to be clicked.
         ("dev", "open") if crate::dev::var_os("ORBIT_DEV_COMMANDS").is_some() => {
@@ -538,12 +561,16 @@ fn run_command(name: &str, cx: &mut App) {
         return;
     };
     log::info!("command: {name}");
-    if let Some(handle) = front_window(cx) {
-        handle
-            .update(cx, |_, window, cx| {
-                window.dispatch_action((command.action)(), cx)
-            })
-            .ok();
+    match front_window(cx) {
+        Some(handle) => {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.dispatch_action((command.action)(), cx)
+                })
+                .ok();
+        }
+        // With every window closed, as the menu bar would send it.
+        None => cx.dispatch_action(&*(command.action)()),
     }
 }
 
@@ -719,7 +746,7 @@ fn finish_import(imported: sync::Imported, cx: &mut App) {
 /// asked for in an agent's window: they are the person's, with what every
 /// space has seen and what agents may do, and no agent's to read.
 pub(super) fn show_outside_private(url: String, cx: &mut App) {
-    let Some(handle) = frontmost_window(cx) else {
+    let Some(handle) = frontmost_window(cx).or_else(|| super::links::bring_back(cx)) else {
         crate::open_window(WindowStart::urls(vec![url]), cx);
         return;
     };

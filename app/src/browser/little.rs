@@ -163,9 +163,6 @@ fn open(start: Start, cx: &mut App) {
         ..Default::default()
     };
     let opened = cx.open_window(options, move |window, cx| {
-        // A little window can be the last one open, and closing that one
-        // quits.
-        window.on_window_should_close(cx, crate::ask_before_closing_the_last);
         let webview = match page {
             Page::Popup(popup) => match adopted(popup, window, cx) {
                 Some(webview) => webview,
@@ -565,7 +562,7 @@ impl LittleWindow {
                     self.move_to_tab(Some(message.clone()), window, cx);
                 }
             }
-            WebviewEvent::CloseRequested => crate::close_window(window, cx),
+            WebviewEvent::CloseRequested => window.remove_window(),
             WebviewEvent::OpenUrl { url, disposition } => {
                 let (url, disposition) = (url.clone(), *disposition);
                 let profile = self.profile.clone();
@@ -626,7 +623,7 @@ impl LittleWindow {
             .or_else(|| {
                 self.private
                     .is_none()
-                    .then(|| frontmost_window(cx))
+                    .then(|| frontmost_window(cx).or_else(|| super::links::bring_back(cx)))
                     .flatten()
             })
             .or_else(|| {
@@ -817,7 +814,7 @@ impl Render for LittleWindow {
             .flex()
             .flex_col()
             .text_color(rgba(colors().text))
-            .on_action(cx.listener(|_, _: &CloseTab, window, cx| crate::close_window(window, cx)))
+            .on_action(cx.listener(|_, _: &CloseTab, window, _| window.remove_window()))
             .on_action(cx.listener(|this, _: &Reload, _, cx| this.webview.read(cx).reload()))
             .on_action(cx.listener(|this, _: &Back, _, cx| this.webview.read(cx).go_back()))
             .on_action(cx.listener(|this, _: &Forward, _, cx| this.webview.read(cx).go_forward()))

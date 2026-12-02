@@ -2321,6 +2321,82 @@ def check_print(ctx):
 # running, or says that it would not start.
 
 
+def close_every_window(ctx, url):
+    """Closes every window, the one with `url` showing last, and waits for
+    the app to be left running with none. Returns what the session says."""
+    ctx.finish_check()
+    mark = ctx.page_request("dev", "close-windows", last=url)
+    if not wait_until(lambda: not [t for t in ctx.targets() if is_page(t)], 10, 0.25):
+        raise Failed(f"pages were still open 10 seconds after every window closed{ctx.said(mark)}")
+    # The window that went last stays in the session, for the next window or
+    # the next launch. Long enough for a quit, had there been one.
+    kept = ctx.wait_session(
+        lambda session: len(session_windows(session)) == 1 and url in session_tabs(session)
+    )
+    time.sleep(SAVE_DELAY + 1.5)
+    if not ctx.app_alive():
+        raise Failed(
+            f"the app left with {ctx.process.poll()} when its last window was closed"
+        )
+    if not kept:
+        session = ctx.session()
+        raise Failed(
+            f"with every window closed, {SESSION_FILE} has {len(session_windows(session))} "
+            f"windows and the last one's tab {'' if url in session_tabs(session) else 'not '}"
+            "among their tabs"
+        )
+
+
+def one_window_with(ctx, urls, how):
+    """Fails unless the browser is back to one window that has `urls`."""
+
+    def back(session):
+        return len(session_windows(session)) == 1 and set(urls) <= set(session_tabs(session))
+
+    # Past a save, in case a second window is on its way into the file.
+    time.sleep(SAVE_DELAY + 1.5)
+    if not ctx.wait_session(back):
+        session = ctx.session()
+        missing = [url for url in urls if url not in session_tabs(session)]
+        raise Failed(
+            f"after {how}, {SESSION_FILE} has {len(session_windows(session))} windows, "
+            f"and {len(missing)} of the {len(urls)} tabs expected are not in them"
+        )
+
+
+@check("last-window", "Closing the last window leaves the app running, and the window comes back")
+def check_last_window(ctx):
+    if not ctx.app:
+        raise Unavailable("an attached browser's windows are not ours to close")
+    url = ctx.fresh_tab("last-window").opened_url
+    if not ctx.wait_session(lambda session: url in active_urls(session)):
+        raise Failed(f"the tab never reached {SESSION_FILE} as the one showing")
+    close_every_window(ctx, url)
+    # No window to send it to: it goes the way the menu bar's does.
+    ctx.core_id = None
+    ctx.avoid = set()
+    mark = ctx.command("New Window")
+    if not ctx.new_target(url, 15):
+        raise Failed(f"New Window with none open did not bring the tab back{ctx.said(mark)}")
+    one_window_with(ctx, [url], "New Window with none open")
+
+    close_every_window(ctx, url)
+    ctx.tabs_opened += 1
+    link = ctx.site.url(tab_path("/target", "last-window-link", ctx.tabs_opened))
+    second = ctx.app.launch_again([link], ctx.app.out / "last-window-link.log")
+    try:
+        opened = ctx.new_target(link, 20)
+    finally:
+        end_group(second, signal.SIGKILL)
+    if not opened:
+        raise Failed("a link from outside opened no page with every window closed")
+    one_window_with(ctx, [url, link], "a link from outside with none open")
+    return (
+        "with every window closed the app stayed up; New Window brought the window "
+        "back with its tab, and so did a link from outside, with the link beside it"
+    )
+
+
 @check("crash-restore", "Tabs come back after the app is killed")
 def check_crash_restore(ctx):
     if not ctx.app:

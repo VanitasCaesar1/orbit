@@ -44,6 +44,10 @@ struct Sessions {
     /// The launch is still opening the links it was started with: the tabs
     /// they become are noted (`WindowSession::launch_tabs`).
     launching: bool,
+    /// The last window, closed with the browser left running. It is still in
+    /// `windows`, for the next window to open as it was
+    /// (`take_left_behind`), or the next launch.
+    left: Option<EntityId>,
 }
 
 impl Global for Sessions {}
@@ -84,10 +88,65 @@ impl Sessions {
         match sessions.windows.iter_mut().find(|(id, _)| *id == window) {
             Some((_, old)) if *old == saved => return,
             Some((_, old)) => *old = saved,
-            None => sessions.windows.push((window, saved)),
+            None => {
+                // A window of its own, not the one left behind come back.
+                sessions.close_left_for_good();
+                sessions.windows.push((window, saved));
+            }
         }
         Self::save_in_background(cx);
     }
+
+    /// Another window has taken the place of the one left behind, which was
+    /// closed for good then: like any window closed while others are open,
+    /// it leaves the session, and its Today tabs go to the archive.
+    fn close_left_for_good(&mut self) {
+        let Some(left) = self.left.take() else {
+            return;
+        };
+        let Some(at) = self.windows.iter().position(|(id, _)| *id == left) else {
+            return;
+        };
+        let (_, saved) = self.windows.remove(at);
+        let today = saved.spaces.into_iter().flat_map(|space| space.today);
+        let today = today.map(|tab| (tab.url, tab.title)).collect();
+        crate::archive::add(today, crate::session::unix_now());
+    }
+}
+
+/// The window that was closed last and left the browser running without one,
+/// for a window that opens now to be it again. None when a window is open, or
+/// when that one had nothing worth bringing back.
+pub(super) fn take_left_behind(cx: &mut App) -> Option<LeftBehind> {
+    take_left_behind_from(cx.global_mut::<Sessions>())
+}
+
+fn take_left_behind_from(sessions: &mut Sessions) -> Option<LeftBehind> {
+    let left = sessions.left.take()?;
+    let at = sessions.windows.iter().position(|(id, _)| *id == left)?;
+    let (id, saved) = sessions.windows.remove(at);
+    saved.worth_restoring().then_some(LeftBehind { id, saved })
+}
+
+/// The window [`take_left_behind`] gave, for [`put_back_left_behind`] should
+/// it not open after all.
+pub(super) struct LeftBehind {
+    id: EntityId,
+    pub saved: SavedWindow,
+}
+
+/// The window taken to open as it was did not open: it stays where it was,
+/// for the next window or the next launch, and its tabs are not lost.
+pub(super) fn put_back_left_behind(left: LeftBehind, cx: &mut App) {
+    put_back_left_behind_in(cx.global_mut::<Sessions>(), left);
+}
+
+fn put_back_left_behind_in(sessions: &mut Sessions, left: LeftBehind) {
+    if sessions.windows.iter().any(|(id, _)| *id == left.id) {
+        return;
+    }
+    sessions.windows.push((left.id, left.saved));
+    sessions.left = Some(left.id);
 }
 
 /// Takes in the tab a little window holds, and saves it if it changed.
@@ -203,7 +262,7 @@ fn start_afresh(crash: Option<crate::crash::Notice>, cx: &mut App) {
     if !sessions.windows.is_empty() || !sessions.little.is_empty() {
         Sessions::save_in_background(cx);
     }
-    // First, or closing the last of the old ones would quit.
+    // First, or the last of the old ones would be left behind to come back.
     let fresh = crate::open_window(super::WindowStart::arrived(links), cx);
     for (handle, _) in old {
         handle
@@ -427,9 +486,10 @@ impl BrowserWindow {
         Sessions::store(cx.entity_id(), self.saved_window(cx), cx);
     }
 
-    /// The window is closing. The last one out quits the app, and what it had
-    /// comes back next time. Any other was closed for good, so its session
-    /// goes, and its Today tabs go to the archive rather than vanish.
+    /// The window is closing. The last one out leaves the browser running,
+    /// and what it had comes back with the next window, or the next launch.
+    /// Any other was closed for good, so its session goes, and its Today
+    /// tabs go to the archive rather than vanish.
     fn leave_session(&mut self, id: EntityId, cx: &mut App) {
         let sessions = cx.global::<Sessions>();
         let discarded = sessions.discarded.contains(&id);
@@ -438,6 +498,7 @@ impl BrowserWindow {
         }
         if !sessions.windows.iter().any(|(other, _)| *other != id) {
             Sessions::store(id, self.saved_window(cx), cx);
+            cx.global_mut::<Sessions>().left = Some(id);
             return;
         }
         let tabs = self.spaces.iter().flat_map(|space| &space.tabs);
@@ -936,6 +997,28 @@ mod tests {
         .map(crash_message);
         let distinct: std::collections::HashSet<_> = messages.iter().collect();
         assert_eq!(distinct.len(), messages.len());
+    }
+
+    #[test]
+    fn a_left_window_that_does_not_open_stays_left() {
+        let session = crate::session::from_json(&serde_json::json!({
+            "windows": [{ "closed": [{ "url": "https://a.example", "title": "A" }] }]
+        }));
+        let saved = session.windows.into_iter().next().unwrap();
+        assert!(saved.worth_restoring());
+        let id = EntityId::from(7u64);
+        let mut sessions = Sessions::default();
+        sessions.windows.push((id, saved.clone()));
+        sessions.left = Some(id);
+
+        let left = take_left_behind_from(&mut sessions).unwrap();
+        assert!(sessions.windows.is_empty());
+        assert!(sessions.left.is_none());
+
+        put_back_left_behind_in(&mut sessions, left);
+        assert_eq!(sessions.windows, vec![(id, saved)]);
+        assert_eq!(sessions.left, Some(id));
+        assert!(take_left_behind_from(&mut sessions).is_some());
     }
 
     #[test]

@@ -233,9 +233,48 @@ pub fn open_urls(urls: Vec<String>, cx: &mut App) {
         })
     });
     if !matches!(shown, Some(Ok(()))) {
-        crate::open_window(WindowStart::arrived(urls), cx);
+        open_or_bring_back(urls, cx);
     }
     cx.activate(true);
+}
+
+/// Whether one of the browser's own windows is open, private ones too: not
+/// an agent's, Settings or a little window.
+pub fn has_window(cx: &App) -> bool {
+    let mut browsers = cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast());
+    browsers.any(|window: WindowHandle<BrowserWindow>| {
+        window.read(cx).is_ok_and(|window| !window.is_agent())
+    })
+}
+
+/// The window that was closed last, open again as it was, if the browser has
+/// been running without one since. For what would otherwise open a new
+/// window for want of one to open in.
+pub(super) fn bring_back(cx: &mut App) -> Option<WindowHandle<BrowserWindow>> {
+    let left = super::session::take_left_behind(cx)?;
+    let opened = crate::open_window(WindowStart::restored(left.saved.clone()), cx);
+    if opened.is_none() {
+        super::session::put_back_left_behind(left, cx);
+    }
+    opened
+}
+
+/// A window for when none can take what there is to open. If the last one
+/// was closed and the browser left running, it comes back as it was, with
+/// `urls` opened in it. Otherwise a new one, on `urls` or the home page.
+pub fn open_or_bring_back(urls: Vec<String>, cx: &mut App) -> Option<WindowHandle<BrowserWindow>> {
+    let Some(window) = bring_back(cx) else {
+        return crate::open_window(WindowStart::arrived(urls), cx);
+    };
+    if !urls.is_empty() {
+        window
+            .update(cx, |this, window, cx| this.open_arrivals(urls, window, cx))
+            .ok();
+    }
+    Some(window)
 }
 
 /// Opens what a second launch was given on its command line.

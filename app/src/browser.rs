@@ -76,7 +76,7 @@ mod unread;
 pub(crate) use agent::{Go, Grant, GLIDE};
 pub(crate) use extensions::{eval_in_core_of, profile_key};
 pub(crate) use links::frontmost_window;
-pub use links::{open_urls, Arrivals, WindowStart};
+pub use links::{has_window, open_or_bring_back, open_urls, Arrivals, WindowStart};
 pub use little::restore as restore_little;
 pub use notifications::start as start_notifications;
 pub use onboarding::{
