@@ -29,8 +29,8 @@ use std::{
 use gpui::{
     div, img, point, prelude::*, px, rgba, size, AnyElement, App, Bounds, Context, Entity,
     Focusable, FontWeight, Global, Keystroke, MouseButton, Pixels, Point, Role, SharedString,
-    Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions,
+    Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId,
+    WindowKind, WindowOptions,
 };
 use gpui_cef::{Webview, WebviewEvent, WebviewOptions};
 use serde_json::{json, Value};
@@ -222,6 +222,15 @@ pub(crate) struct Hub {
     /// own extension's page is up to do it: Chromium loads every extension
     /// into every profile, and a change asked for earlier would be lost.
     pending: Vec<(String, bool)>,
+    /// Extensions to turn off and on in this profile: see [`Restarts`].
+    restarts: Restarts,
+    /// How each extension's manifest started its worker when this profile
+    /// loaded it (`extensions::worker_launch`), by folder: what Chromium runs
+    /// there until the next launch, however the folder changes.
+    launch_workers: HashMap<String, Option<String>>,
+    /// What this profile restarted while running, by folder: the same again
+    /// needs no second restart (see [`Restart::note`]).
+    live_restarts: HashMap<String, String>,
     core_ready: bool,
     /// What was added here that only a restart starts: Chromium adds an
     /// extension to a profile other than the main one only as it launches.
@@ -271,6 +280,103 @@ pub(crate) struct Hub {
     /// Folders of what is pinned beside the address.
     pinned: Vec<String>,
     _observers: Vec<Subscription>,
+}
+
+/// One extension to turn off and on in a profile: see [`Restarts`].
+#[derive(Clone, Debug, PartialEq)]
+struct Restart {
+    dir: PathBuf,
+    /// The folder as it was when this was asked for
+    /// (`extensions::fingerprint`): what the profile runs once it is done.
+    hash: String,
+    /// Whether the profile runs the folder wholly once it is done, so it can
+    /// be noted (`extensions::note_run`). Not after a restart while the
+    /// profile runs: Chromium turns back on the extension it parsed at launch
+    /// (`ExtensionRegistrar::EnableExtension`), so only the worker's scripts
+    /// are new, and the next launch has to restart it again.
+    note: bool,
+}
+
+/// Extensions a profile has to turn off and on, so Chromium runs what is on
+/// disk now instead of the service worker it registered before an update
+/// (see `extensions::changed_since_run`). Like [`Hub::pending`], they wait for
+/// Orbit's own extension's page; and one extension has one restart under way
+/// at a time.
+#[derive(Default)]
+struct Restarts {
+    /// Wanted and not yet asked of Chromium, in order: waiting for the page,
+    /// or for the one under way for the same extension.
+    queued: Vec<(String, Restart)>,
+    /// Asked of Chromium and not yet answered.
+    asked: HashMap<String, Restart>,
+}
+
+impl Restarts {
+    /// Notes a restart, and says whether it can be asked for now. One under
+    /// way for the same folder as it is now is enough; one under way for an
+    /// older one is followed by another.
+    fn ask(&mut self, id: &str, restart: Restart, ready: bool) -> bool {
+        if let Some(asked) = self.asked.get(id) {
+            if asked.hash != restart.hash || (restart.note && !asked.note) {
+                self.queue(id, restart);
+            }
+            return false;
+        }
+        if !ready {
+            self.queue(id, restart);
+            return false;
+        }
+        self.queued.retain(|(queued, _)| queued != id);
+        self.asked.insert(id.to_string(), restart);
+        true
+    }
+
+    fn queue(&mut self, id: &str, restart: Restart) {
+        match self.queued.iter_mut().find(|(queued, _)| queued == id) {
+            Some(queued) => queued.1 = restart,
+            None => self.queued.push((id.to_string(), restart)),
+        }
+    }
+
+    /// What can be asked for now that the page is up: the queued ones with
+    /// none under way. They count as asked from here.
+    fn take_ready(&mut self) -> Vec<String> {
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queued)
+            .into_iter()
+            .partition(|(id, _)| !self.asked.contains_key(id));
+        self.queued = waiting;
+        ready
+            .into_iter()
+            .map(|(id, restart)| {
+                self.asked.insert(id.clone(), restart);
+                id
+            })
+            .collect()
+    }
+
+    /// The restart Chromium has answered for, whatever the answer was.
+    fn answered(&mut self, id: &str) -> Option<Restart> {
+        self.asked.remove(id)
+    }
+
+    /// The page that was asked went away before answering: what it was asked
+    /// is asked again of the next, ahead of anything newer for the same
+    /// extension, which then follows it.
+    fn requeue_asked(&mut self) {
+        let asked: Vec<_> = self.asked.drain().collect();
+        for (id, restart) in asked {
+            let newer = self.queued.iter().position(|(queued, _)| *queued == id);
+            if newer.is_none() {
+                self.queued.insert(0, (id, restart));
+            }
+        }
+    }
+
+    /// The extension was turned off or removed here: nothing waiting for it
+    /// is asked any more. One under way is answered, and the answer checks.
+    fn drop(&mut self, id: &str) {
+        self.queued.retain(|(queued, _)| queued != id);
+    }
 }
 
 /// The hubs, by profile key, the main profile's first.
@@ -486,6 +592,9 @@ impl Hub {
             })
             .detach();
             hub.update(cx, |hub, cx| {
+                // The browser outlives its windows now: one closed since
+                // must not be taken for a place to open pages in.
+                hub.forget_closed_windows(cx);
                 hub.windows.push((id, handle));
                 let observer = cx.observe(&browser, |hub, _, cx| hub.schedule_sync(cx));
                 hub._observers.push(observer);
@@ -604,6 +713,8 @@ impl Hub {
             };
             this.update(cx, |this, cx| {
                 cx.set_global(Launched(loaded));
+                // Before any profile looks: what removals left behind.
+                extensions::prune_runs();
                 this.load_for_profile(cx);
                 this.dev_install(cx);
             })
@@ -630,6 +741,10 @@ impl Hub {
         dirs.sort_by_key(|dir| !extensions::is_core(dir));
         for dir in dirs {
             let id = id_of(&dir);
+            self.launch_workers.insert(
+                extensions::folder_key(&dir),
+                extensions::worker_launch(&dir),
+            );
             let info = match extensions::info(&dir) {
                 Ok(info) => info,
                 Err(error) => {
@@ -651,6 +766,11 @@ impl Hub {
                 // that did not finish.
                 (Some(true), Some(id)) => {
                     self.pending.push((id.clone(), true));
+                    // Updated since this profile last started it. Chromium
+                    // parsed it afresh as this profile opened.
+                    if extensions::changed_since_run(&dir, &self.key) {
+                        self.restart_in_chromium(&id, &dir, true, cx);
+                    }
                     self.add(id, self.as_here(info), cx)
                 }
                 (Some(true), None) if self.is_main() => {
@@ -689,12 +809,15 @@ impl Hub {
     }
 
     /// Makes the changes that waited for Orbit's own extension's page.
-    fn flush_pending(&mut self, cx: &App) {
+    fn flush_pending(&mut self, cx: &mut Context<Self>) {
         if !self.core_ready {
             return;
         }
         for (id, enabled) in std::mem::take(&mut self.pending) {
             self.set_enabled_in_chromium(&id, enabled, cx);
+        }
+        for id in self.restarts.take_ready() {
+            self.send_restart(&id, cx);
         }
     }
 
@@ -706,6 +829,8 @@ impl Hub {
     ///   that profile's spaces instead of the main one.
     /// - ORBIT_DEV_EXTENSION_OFFER=<folder>[,<folder>...] shows the prompt for
     ///   those.
+    /// - ORBIT_DEV_EXTENSION_UPDATE=<folder> applies that folder as an update
+    ///   to what is installed from it, as one from the Web Store would be.
     /// - ORBIT_DEV_EXTENSION_PRESS=<name> presses that extension's button after
     ///   a few seconds.
     /// - ORBIT_DEV_EXTENSION_REMOVE=<name> removes it after a few more.
@@ -751,6 +876,25 @@ impl Hub {
     }
 
     fn dev_tools(&mut self, cx: &mut Context<Self>) {
+        if let Ok(folder) = crate::dev::var("ORBIT_DEV_EXTENSION_UPDATE") {
+            // ORBIT_DEV_EXTENSION_UPDATE_DELAY=<seconds> waits first, so the
+            // other spaces are up and the update reaches them live.
+            let delay = crate::dev::var("ORBIT_DEV_EXTENSION_UPDATE_DELAY")
+                .ok()
+                .and_then(|seconds| seconds.parse().ok())
+                .map_or(Duration::ZERO, Duration::from_secs);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                this.update(cx, |this, cx| {
+                    match extensions::stage(Path::new(&folder), None) {
+                        Ok(update) => this.apply_update(update, cx),
+                        Err(error) => log::error!("ORBIT_DEV_EXTENSION_UPDATE: {error}"),
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
         if let Ok(folders) = crate::dev::var("ORBIT_DEV_EXTENSION_OFFER") {
             self.stage_folders(folders.split(',').map(PathBuf::from).collect(), cx);
         }
@@ -825,32 +969,41 @@ impl Hub {
     }
 
     fn add(&mut self, id: String, info: Info, cx: &mut Context<Self>) {
-        let Some((_, handle)) = self.windows.first().copied() else {
-            return;
-        };
+        self.forget_closed_windows(cx);
         let bridge = format!("chrome-extension://{id}/orbit_bridge/");
         let url = format!("{bridge}host.html");
         // Off-screen and never shown, so it costs no drawing. It outlives the
-        // window it is made in: only a native page needs its window.
+        // window it is made in: only a native page needs its window. Made in
+        // the first window that takes it.
         let page = self.page_options(url.clone());
-        let host = handle.update(cx, |_, window, cx| {
-            cx.new(|cx| {
-                Webview::new(
-                    window,
-                    cx,
-                    WebviewOptions {
-                        frame_rate: 1,
-                        // Any extension can send a page it knows the id of
-                        // elsewhere with Chromium's own `tabs.update`, and
-                        // what loads there could then say anything. Orbit's
-                        // own host page is bound the same way.
-                        message_source: Some(extensions::host_message_source(&id)),
-                        ..page
-                    },
-                )
-            })
+        let windows: Vec<_> = self.windows.iter().map(|(_, handle)| *handle).collect();
+        let host = windows.into_iter().find_map(|handle| {
+            let page = page.clone();
+            handle
+                .update(cx, |_, window, cx| {
+                    cx.new(|cx| {
+                        Webview::new(
+                            window,
+                            cx,
+                            WebviewOptions {
+                                frame_rate: 1,
+                                // Any extension can send a page it knows the
+                                // id of elsewhere with Chromium's own
+                                // `tabs.update`, and what loads there could
+                                // then say anything. Orbit's own host page is
+                                // bound the same way.
+                                message_source: Some(extensions::host_message_source(&id)),
+                                ..page
+                            },
+                        )
+                    })
+                })
+                .ok()
         });
-        let Ok(host) = host else { return };
+        let Some(host) = host else {
+            log::warn!("no window to start {id}'s host page in");
+            return;
+        };
         // Sent elsewhere it can no longer speak, and neither can its extension.
         let keep_home = cx.observe(&host, move |_, host, cx| {
             let host = host.read(cx);
@@ -870,7 +1023,12 @@ impl Hub {
                 match event {
                     WebviewEvent::Message(message) => this.on_core_message(message, cx),
                     // Orbit's pages speak through it, the welcome page too.
-                    WebviewEvent::Crashed(_) => restart_host(&host, cx),
+                    // Until it says it is ready again, what it is asked waits.
+                    WebviewEvent::Crashed(_) => {
+                        this.core_ready = false;
+                        this.restarts.requeue_asked();
+                        restart_host(&host, cx);
+                    }
                     _ => {}
                 }
             });
@@ -927,6 +1085,9 @@ impl Hub {
             return;
         };
         if message["ready"] == true {
+            // A page that loads again never answers what the last one was
+            // asked: that is asked again.
+            self.restarts.requeue_asked();
             self.core_ready = true;
             self.flush_pending(cx);
             self.schedule_sync(cx);
@@ -944,6 +1105,9 @@ impl Hub {
             // Each answer is the whole list, so closed pages drop out.
             self.tab_ids = targets.into_iter().collect();
             self.schedule_sync(cx);
+        } else if message["restarted"] == true {
+            let id = message["enabled"].as_str().unwrap_or_default().to_string();
+            self.on_restarted(&id, &message, cx);
         } else if message["on"] == true {
             // Back on: only now can its host page load.
             let id = message["enabled"].as_str().unwrap_or_default();
@@ -954,7 +1118,8 @@ impl Hub {
             if let Some(disabled) = index.map(|index| self.disabled.remove(index)) {
                 self.add(id.to_string(), disabled.info, cx);
             } else if let Some(extension) = self.extension(id) {
-                // Its page opened while it was still off, and found nothing.
+                // Its page opened while it was still off, and found nothing,
+                // or it was started over and its page went with the old run.
                 let url = format!("chrome-extension://{id}/orbit_bridge/host.html");
                 extension.host.read(cx).load_url(&url);
             }
@@ -1084,6 +1249,7 @@ impl Hub {
             return;
         };
         self.forget_pages_of(&extension.id, cx);
+        self.restarts.drop(&extension.id);
         self.set_enabled_in_chromium(&extension.id, false, cx);
         extensions::set_state_in(&extension.info.dir, &self.key, Some(false));
         let info = extensions::info(&extension.info.dir).unwrap_or(extension.info);
@@ -1097,9 +1263,16 @@ impl Hub {
         cx.notify();
     }
 
-    /// Closes what an extension has open and drops what it asked for, for when
-    /// it stops running.
+    /// Closes what an extension has open and drops what it asked for, its
+    /// menus too, for when it stops running.
     fn forget_pages_of(&mut self, extension: &str, cx: &mut Context<Self>) {
+        self.forget_run_of(extension, cx);
+        update_menus(|menus| menus.remove_all(extension));
+    }
+
+    /// [`Self::forget_pages_of`] but for its menus, for when it is started
+    /// over and goes on as it was.
+    fn forget_run_of(&mut self, extension: &str, cx: &mut Context<Self>) {
         let open = self.popup.as_ref();
         if open.is_some_and(|popup| popup.extension == extension) {
             self.close_popup(cx);
@@ -1114,7 +1287,6 @@ impl Hub {
         for (_, call, _) in held {
             self.reply(extension, &call.id, Err(windows::NOT_YET.into()), cx);
         }
-        update_menus(|menus| menus.remove_all(extension));
         self.active_tabs.remove(extension);
         self.badges.retain(|(owner, _), _| owner != extension);
         self.popup_pages.retain(|(owner, _), _| owner != extension);
@@ -1172,6 +1344,158 @@ impl Hub {
             .ok();
         })
         .detach();
+    }
+
+    /// Turns an extension off and on in this profile, so Chromium registers
+    /// the service worker its files name now. Its pages close, and its host
+    /// page loads again once it is back on ([`Self::on_restarted`]). `note`:
+    /// see [`Restart::note`].
+    fn restart_in_chromium(&mut self, id: &str, dir: &Path, note: bool, cx: &mut Context<Self>) {
+        let Some(hash) = extensions::fingerprint(dir) else {
+            return;
+        };
+        log::info!(
+            "starting {} over in {:?}: it changed",
+            extensions::folder_key(dir),
+            self.key
+        );
+        let restart = Restart {
+            dir: dir.to_path_buf(),
+            hash,
+            note,
+        };
+        if self.restarts.ask(id, restart, self.core_ready) {
+            self.send_restart(id, cx);
+        }
+    }
+
+    fn send_restart(&mut self, id: &str, cx: &mut Context<Self>) {
+        // Its menus stay: it made them, and coming back on is no reason for
+        // it to make them again.
+        self.forget_run_of(id, cx);
+        if let Some((core, _)) = &self.core {
+            let id = Value::from(id);
+            core.read(cx)
+                .eval(&format!("window.__orbitRestart?.({id})"));
+        }
+    }
+
+    /// Orbit's own extension says how a restart went: the extension is on or
+    /// off now, whichever was asked.
+    fn on_restarted(&mut self, id: &str, message: &Value, cx: &mut Context<Self>) {
+        if let Some(error) = message["error"].as_str() {
+            log::warn!("starting {id} over in {:?} went wrong: {error}", self.key);
+        }
+        let Some(restart) = self.restarts.answered(id) else {
+            return;
+        };
+        let on = message["on"] == true;
+        let wanted = extensions::state_in(&restart.dir, &self.key) == Some(true);
+        match (wanted, on) {
+            // Turned off here meanwhile: it stays off, whatever the restart
+            // left it as.
+            (false, true) => self.set_enabled_in_chromium(id, false, cx),
+            (false, false) => {}
+            (true, true) => {
+                if let Some(extension) = self.extension(id) {
+                    let url = format!("chrome-extension://{id}/orbit_bridge/host.html");
+                    extension.host.read(cx).load_url(&url);
+                }
+                if restart.note && message.get("error").is_none() {
+                    extensions::note_run(&restart.dir, &self.key, &restart.hash);
+                }
+                self.reload_extension_tabs(id, cx);
+            }
+            // Wanted on, and left off by something that went wrong.
+            (true, false) => self.set_enabled_in_chromium(id, true, cx),
+        }
+        // Another may have waited for this one.
+        self.flush_pending(cx);
+    }
+
+    /// Tabs showing an extension's own pages in this profile: Chromium tore
+    /// them down as it turned the extension off.
+    fn reload_extension_tabs(&self, id: &str, cx: &mut Context<Self>) {
+        let profile = self.profile.clone();
+        for (_, handle) in &self.windows {
+            handle
+                .update(cx, |browser, _, cx| {
+                    browser.reload_extension_pages(profile.as_deref(), id, cx)
+                })
+                .ok();
+        }
+    }
+
+    /// An update is in place, and the main profile has loaded it: every other
+    /// profile running it starts it over, which nothing else would make it
+    /// do (see `extensions::changed_since_run`).
+    fn restart_elsewhere(&self, dir: &Path, cx: &mut Context<Self>) {
+        let me = cx.entity_id();
+        for hub in all_hubs(cx) {
+            if hub.entity_id() == me {
+                continue;
+            }
+            hub.update(cx, |hub, cx| hub.restart_updated(dir, cx));
+        }
+    }
+
+    /// [`Self::restart_elsewhere`], in one profile.
+    fn restart_updated(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let folder = extensions::folder_key(dir);
+        let now = extensions::fingerprint(dir);
+        let live = self.live_restarts.get(&folder).map(String::as_str);
+        let changed = extensions::changed_since_run(dir, &self.key);
+        if !live_restart_wanted(changed, live, now.as_deref()) {
+            return;
+        }
+        let Some(index) = self
+            .extensions
+            .iter()
+            .position(|extension| same_path(&extension.info.dir, dir))
+        else {
+            // Off here: turning it on registers its worker afresh. Its info
+            // says what is there now.
+            if let Ok(info) = extensions::info(dir) {
+                let here = self.as_here(info);
+                if let Some(disabled) = self
+                    .disabled
+                    .iter_mut()
+                    .find(|d| same_path(&d.info.dir, dir))
+                {
+                    disabled.info = here;
+                }
+            }
+            return;
+        };
+        if let Ok(info) = extensions::info(dir) {
+            self.extensions[index].info = self.as_here(info);
+        }
+        // Chromium would turn on the worker it parsed at launch, which may no
+        // longer be there: only a relaunch reads the new one.
+        let launched = self.launch_workers.get(&folder).cloned().flatten();
+        if !live_restart_applies(
+            launched.as_deref(),
+            extensions::worker_launch(dir).as_deref(),
+        ) {
+            let name = self.extensions[index].info.name.clone();
+            self.ask_restart(name, cx);
+            self.send_manage_state(cx);
+            return;
+        }
+        let id = self.extensions[index].id.clone();
+        self.restart_in_chromium(&id, dir, false, cx);
+        if let Some(now) = now {
+            self.live_restarts.insert(folder.clone(), now);
+        }
+        // Dev tool: ORBIT_DEV_EXTENSION_OFF_IN_RESTART=1 turns it off here
+        // while that restart is under way, as someone could.
+        if crate::dev::var("ORBIT_DEV_EXTENSION_OFF_IN_RESTART").is_ok() {
+            log::info!("turning {folder} off in {:?} during its restart", self.key);
+            self.disable(&folder, cx);
+            return;
+        }
+        self.send_manage_state(cx);
+        cx.notify();
     }
 
     fn set_enabled_in_chromium(&mut self, id: &str, enabled: bool, cx: &App) {
@@ -1879,6 +2203,24 @@ impl Hub {
         }
     }
 
+    /// Lets go of windows that have closed, and their side panels. Asks the
+    /// app which windows are open rather than reading each: one that is
+    /// being updated right now cannot be read, and is still open.
+    fn forget_closed_windows(&mut self, cx: &App) {
+        let open: HashSet<WindowId> = cx
+            .windows()
+            .iter()
+            .map(|window| window.window_id())
+            .collect();
+        let before = self.windows.len();
+        self.windows
+            .retain(|(_, handle)| open.contains(&handle.window_id()));
+        if self.windows.len() != before {
+            let open: HashSet<i64> = self.windows.iter().map(|(id, _)| *id).collect();
+            self.panels.retain(|window, _| open.contains(window));
+        }
+    }
+
     fn schedule_sync(&mut self, cx: &mut Context<Self>) {
         if self.extensions.is_empty() || self.sync.is_some() {
             return;
@@ -1911,9 +2253,7 @@ impl Hub {
 
     /// Tells extensions what changed since last time.
     fn send_events(&mut self, cx: &mut Context<Self>) {
-        self.windows.retain(|(_, handle)| handle.read(cx).is_ok());
-        let open: HashSet<i64> = self.windows.iter().map(|(id, _)| *id).collect();
-        self.panels.retain(|window, _| open.contains(window));
+        self.forget_closed_windows(cx);
         self.refresh_bounds(cx);
         if self.request_tab_ids(cx) {
             // Until it comes, or the core's page is up to answer.
@@ -2321,10 +2661,12 @@ impl Hub {
                         this.store_request = None;
                     }
                     let result = result.map(|(id, info)| {
+                        // Loaded just now, which only the main profile does.
+                        let live = id.is_some();
                         // Another profile has it running since launch, so
                         // Chromium has it in this one too, turned off.
                         let id = id.or_else(|| launched_id(&info.dir, cx));
-                        (id, this.as_here(info))
+                        (id, this.as_here(info), live)
                     });
                     match &result {
                         Ok(_) => added += 1,
@@ -2334,11 +2676,11 @@ impl Hub {
                         )),
                     }
                     match result {
-                        Ok((None, info)) => {
+                        Ok((None, info, _)) => {
                             this.ask_restart(info.name.clone(), cx);
                             this.disabled.push(Disabled { id: None, info });
                         }
-                        Ok((Some(id), info)) => {
+                        Ok((Some(id), info, live)) => {
                             // Said by whoever asked, as failures are.
                             if offer_failures {
                                 this.toast(format!("Added {}", info.name), cx);
@@ -2353,7 +2695,23 @@ impl Hub {
                             // One turned off earlier stays off in Chromium,
                             // however it is loaded again.
                             this.set_enabled_in_chromium(&id, true, cx);
+                            // Loaded live here, from the manifest as it is
+                            // now: this profile runs the folder. Elsewhere
+                            // Chromium still has what it parsed at launch,
+                            // this profile too when it is not the main one,
+                            // so there it only starts over, and the next
+                            // launch makes it so.
+                            if live {
+                                if let Some(hash) = extensions::fingerprint(&info.dir) {
+                                    extensions::note_run(&info.dir, &this.key, &hash);
+                                }
+                            }
+                            let dir = info.dir.clone();
                             this.add(id, info, cx);
+                            if !live {
+                                this.restart_updated(&dir, cx);
+                            }
+                            this.restart_elsewhere(&dir, cx);
                         }
                         Err(error) => {
                             log::error!("could not add an extension: {error}");
@@ -2393,6 +2751,7 @@ impl Hub {
         };
         if let Some(id) = &id {
             self.forget_pages_of(id, cx);
+            self.restarts.drop(id);
         }
         let waiting =
             matches!(&self.offer, Some(Offer::Update { item, .. }) if item.target == info.dir);
@@ -2404,6 +2763,7 @@ impl Hub {
         self.toast(format!("Removed {}", info.name), cx);
         // Other spaces keep theirs: here it only stops.
         if extensions::set_state_in(&info.dir, &self.key, None) > 0 {
+            extensions::forget_run(&info.dir, Some(&self.key));
             if let Some(id) = &id {
                 self.set_enabled_in_chromium(id, false, cx);
             }
@@ -2433,6 +2793,7 @@ impl Hub {
 
     /// Notes an extension that starts once Orbit restarts, and offers to.
     fn ask_restart(&mut self, name: String, cx: &mut Context<Self>) {
+        log::info!("{name} in {:?} starts at the next launch", self.key);
         if !self.needs_restart.contains(&name) {
             self.needs_restart.push(name);
         }
@@ -2499,6 +2860,22 @@ fn manage_entry(info: &Info) -> Value {
         "options": info.options.is_some(),
         "abilities": info.abilities,
     })
+}
+
+/// Whether a profile that runs an extension should start it over for an
+/// update that just went in: not if it runs the folder as it is already, by
+/// its record or by a restart since launch (`Hub::live_restarts`).
+fn live_restart_wanted(changed: bool, restarted_as: Option<&str>, now: Option<&str>) -> bool {
+    let Some(now) = now else { return false };
+    changed && restarted_as != Some(now)
+}
+
+/// Whether turning an extension off and on in a running profile can bring an
+/// update in. Chromium turns back on what it parsed at launch, so a manifest
+/// that now starts its worker another way (another script, or a module where
+/// it was classic, see [`extensions::worker_launch`]) needs a relaunch.
+fn live_restart_applies(launched: Option<&str>, now: Option<&str>) -> bool {
+    launched == now
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -2740,6 +3117,21 @@ impl BrowserWindow {
             .enumerate()
             .filter_map(|(index, tab)| self.tab_info(tab, index, window_id, ids, cx))
             .collect()
+    }
+
+    /// Loads again the tabs of a profile that show an extension's own pages:
+    /// Chromium tears them down as it turns the extension off.
+    fn reload_extension_pages(&self, profile: Option<&str>, id: &str, cx: &App) {
+        let origin = format!("chrome-extension://{id}/");
+        let here = self
+            .all_tabs()
+            .filter(|tab| super::profiles::same(tab.profile.as_deref(), profile));
+        for page in here.filter_map(|tab| tab.webview.as_ref()) {
+            let page = page.read(cx);
+            if page.url().starts_with(&origin) {
+                page.reload();
+            }
+        }
     }
 
     /// Only the pages of the hub's profile: Orbit's own extension there can
@@ -3430,6 +3822,131 @@ fn describe_offer(items: &[Staged], skipped: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn restart(hash: &str) -> Restart {
+        Restart {
+            dir: PathBuf::from("/x/abc"),
+            hash: hash.into(),
+            note: true,
+        }
+    }
+
+    #[test]
+    fn a_restart_asked_before_the_core_page_waits_once() {
+        let mut restarts = Restarts::default();
+        assert!(!restarts.ask("abc", restart("h1"), false));
+        assert!(!restarts.ask("abc", restart("h1"), false));
+        assert!(!restarts.ask("def", restart("h1"), false));
+        assert_eq!(restarts.take_ready(), ["abc", "def"]);
+        assert!(restarts.take_ready().is_empty());
+    }
+
+    #[test]
+    fn a_restart_goes_at_once_when_the_core_page_is_up() {
+        let mut restarts = Restarts::default();
+        assert!(restarts.ask("abc", restart("h1"), true));
+        assert!(restarts.take_ready().is_empty());
+        // Asked again for the same folder before the answer: the one under
+        // way does.
+        assert!(!restarts.ask("abc", restart("h1"), true));
+        restarts.answered("abc");
+        assert!(restarts.take_ready().is_empty());
+        assert!(restarts.ask("abc", restart("h1"), true));
+    }
+
+    #[test]
+    fn the_answer_carries_the_folder_as_it_was_asked() {
+        let mut restarts = Restarts::default();
+        assert!(restarts.ask("abc", restart("h1"), true));
+        assert_eq!(restarts.answered("abc"), Some(restart("h1")));
+        // Any answer ends it, once.
+        assert_eq!(restarts.answered("abc"), None);
+        assert_eq!(restarts.answered("never-asked"), None);
+    }
+
+    #[test]
+    fn a_newer_folder_while_one_is_under_way_restarts_once_more() {
+        let mut restarts = Restarts::default();
+        assert!(restarts.ask("abc", restart("h1"), true));
+        // An update lands meanwhile: it waits for the answer, not beside it.
+        assert!(!restarts.ask("abc", restart("h2"), true));
+        assert!(!restarts.ask("abc", restart("h3"), true));
+        assert!(restarts.take_ready().is_empty());
+        assert_eq!(restarts.answered("abc").unwrap().hash, "h1");
+        assert_eq!(restarts.take_ready(), ["abc"]);
+        assert_eq!(restarts.answered("abc").unwrap().hash, "h3");
+    }
+
+    #[test]
+    fn a_noting_restart_follows_a_live_one() {
+        let mut restarts = Restarts::default();
+        let live = Restart {
+            note: false,
+            ..restart("h1")
+        };
+        assert!(restarts.ask("abc", live, true));
+        assert!(!restarts.ask("abc", restart("h1"), true));
+        restarts.answered("abc");
+        assert_eq!(restarts.take_ready(), ["abc"]);
+        assert!(restarts.answered("abc").unwrap().note);
+    }
+
+    #[test]
+    fn a_page_that_went_away_is_asked_again() {
+        let mut restarts = Restarts::default();
+        assert!(restarts.ask("abc", restart("h1"), true));
+        assert!(!restarts.ask("def", restart("h1"), false));
+        restarts.requeue_asked();
+        assert_eq!(restarts.take_ready(), ["abc", "def"]);
+        // With a newer one waiting, that one stands for both.
+        let mut restarts = Restarts::default();
+        assert!(restarts.ask("abc", restart("h1"), true));
+        assert!(!restarts.ask("abc", restart("h2"), true));
+        restarts.requeue_asked();
+        assert_eq!(restarts.take_ready(), ["abc"]);
+        assert_eq!(restarts.answered("abc").unwrap().hash, "h2");
+    }
+
+    #[test]
+    fn turning_one_off_drops_what_waits_for_it() {
+        let mut restarts = Restarts::default();
+        assert!(!restarts.ask("abc", restart("h1"), false));
+        assert!(!restarts.ask("def", restart("h1"), false));
+        restarts.drop("abc");
+        assert_eq!(restarts.take_ready(), ["def"]);
+        // One under way still gets its answer, which checks.
+        assert!(restarts.ask("abc", restart("h1"), true));
+        assert!(!restarts.ask("abc", restart("h2"), true));
+        restarts.drop("abc");
+        assert!(restarts.answered("abc").is_some());
+        assert!(restarts.take_ready().is_empty());
+    }
+
+    #[test]
+    fn an_identical_install_restarts_no_space() {
+        // Nothing changed for this space.
+        assert!(!live_restart_wanted(false, None, Some("h1")));
+        // Restarted for this very folder since launch.
+        assert!(!live_restart_wanted(true, Some("h1"), Some("h1")));
+        // A folder that cannot be read.
+        assert!(!live_restart_wanted(true, None, None));
+        assert!(live_restart_wanted(true, None, Some("h1")));
+        assert!(live_restart_wanted(true, Some("h1"), Some("h2")));
+    }
+
+    #[test]
+    fn a_new_worker_path_needs_a_relaunch() {
+        assert!(live_restart_applies(
+            Some("orbit_worker.js"),
+            Some("orbit_worker.js")
+        ));
+        assert!(live_restart_applies(None, None));
+        assert!(!live_restart_applies(
+            Some("bark_worker.js"),
+            Some("orbit_worker.js")
+        ));
+        assert!(!live_restart_applies(None, Some("orbit_worker.js")));
+    }
 
     #[test]
     fn only_the_first_few_pins_that_are_here_show() {

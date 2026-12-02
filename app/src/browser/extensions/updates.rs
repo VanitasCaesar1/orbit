@@ -179,15 +179,23 @@ impl Hub {
                 match result {
                     Ok((Some(id), info)) => {
                         this.forget_pages_of(&id, cx);
+                        // Loaded live, which makes Chromium register its
+                        // worker afresh here.
+                        if let Some(hash) = extensions::fingerprint(&info.dir) {
+                            extensions::note_run(&info.dir, &this.key, &hash);
+                        }
+                        let dir = info.dir.clone();
                         this.add(id, info, cx);
+                        this.restart_elsewhere(&dir, cx);
                     }
-                    // Not on in the main profile. Spaces that have it run
-                    // the new version from their next launch.
+                    // Not on in the main profile.
                     Ok((None, info)) => {
+                        let dir = info.dir.clone();
                         let had = this.disabled.iter().position(|d| d.info.dir == info.dir);
                         if let Some(had) = had {
                             this.disabled[had].info = info;
                         }
+                        this.restart_elsewhere(&dir, cx);
                     }
                     Err(error) => log::error!("could not apply an update: {error}"),
                 }

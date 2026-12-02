@@ -148,6 +148,8 @@ fn remove_disabled_marker(dir: &Path) {
 }
 /// Which spaces' profiles have which extensions: see [`Members`].
 const MEMBERS_FILE: &str = "spaces.json";
+/// What each profile last ran: see [`changed_since_run`].
+const RAN_FILE: &str = "ran.json";
 /// The folders the browser itself installed: see [`installed_dirs`].
 const INSTALLED_FILE: &str = "installed.json";
 /// The schema version of [`INSTALLED_FILE`].
@@ -566,6 +568,172 @@ pub const MAIN_PROFILE: &str = "";
 /// folder, leaves it be.
 fn members_path(dir: &Path) -> Option<PathBuf> {
     Some(dir.parent()?.join(MEMBERS_FILE))
+}
+
+/// What each profile last started of each extension: a hash of its manifest,
+/// by profile key and folder. See [`changed_since_run`].
+type Ran = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Beside [`MEMBERS_FILE`], for the same reason.
+fn ran_path(dir: &Path) -> Option<PathBuf> {
+    Some(dir.parent()?.join(RAN_FILE))
+}
+
+fn read_ran(dir: &Path) -> Ran {
+    ran_path(dir)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// What a profile has to have started for it to run an extension as it is
+/// on disk: its manifest, and what Orbit itself put in the folder. An update
+/// brings a new manifest; a new Orbit brings a new bridge and a new first
+/// line in the worker's wrapper ([`worker_stamp`]), without touching the
+/// manifest. Each part goes in with its name and length, so no two folders
+/// run together into the same text.
+pub fn fingerprint(dir: &Path) -> Option<String> {
+    let manifest = fs::read(dir.join("manifest.json")).ok()?;
+    let mut parts = vec![("manifest.json".to_string(), manifest)];
+    if let Some(wrapper) = worker_path(dir)
+        .filter(|worker| Path::new(worker).file_name() == Some(WORKER_WRAPPER.as_ref()))
+    {
+        parts.push((
+            wrapper.clone(),
+            fs::read(dir.join(&wrapper)).unwrap_or_default(),
+        ));
+    }
+    for name in ["shim.js", "host.js", "host.html"] {
+        let path = format!("{BRIDGE_DIR}/{name}");
+        parts.push((path.clone(), fs::read(dir.join(&path)).unwrap_or_default()));
+    }
+    let mut hasher = Sha256::new();
+    for (name, bytes) in parts {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    let digest = hasher.finalize();
+    Some(
+        digest[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// The service worker an extension's manifest names, as written in it.
+pub fn worker_path(dir: &Path) -> Option<String> {
+    read_manifest(dir)
+        .ok()?
+        .get("background")?
+        .get("service_worker")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// How Chromium starts an extension's worker, as its manifest says: the
+/// script and whether it is a module (`background.type`). Either changing
+/// means the worker is started another way, which only a fresh parse of the
+/// manifest picks up.
+pub fn worker_launch(dir: &Path) -> Option<String> {
+    let manifest = read_manifest(dir).ok()?;
+    let background = manifest.get("background")?;
+    let path = background.get("service_worker")?.as_str()?;
+    let kind = match background.get("type").and_then(Value::as_str) {
+        Some("module") => "module",
+        _ => "classic",
+    };
+    Some(format!("{path} ({kind})"))
+}
+
+/// Whether a profile has yet to start an extension as it is on disk now.
+///
+/// Chromium keeps each profile's service worker registration from one launch
+/// to the next, and registering the same script address again is no update
+/// at all: a profile that slept through an update goes on running the old
+/// worker against the new files. Only the main profile, where an update is
+/// loaded live, drops it by itself. Such a profile has to turn the extension
+/// off and on, which makes Chromium register the worker afresh.
+///
+/// A profile that has no record of one counts as having changed, so what an
+/// earlier Orbit left behind is set right once.
+pub fn changed_since_run(dir: &Path, profile: &str) -> bool {
+    fingerprint(dir).is_some_and(|now| is_changed(&read_ran(dir), profile, &folder_key(dir), &now))
+}
+
+fn is_changed(ran: &Ran, profile: &str, key: &str, now: &str) -> bool {
+    ran.get(profile)
+        .and_then(|folders| folders.get(key))
+        .is_none_or(|hash| hash != now)
+}
+
+/// Notes that a profile runs an extension as it was when `hash` was taken
+/// ([`fingerprint`]): what it started, which the folder may have moved on
+/// from since.
+pub fn note_run(dir: &Path, profile: &str, hash: &str) {
+    let mut ran = read_ran(dir);
+    let key = folder_key(dir);
+    if !is_changed(&ran, profile, &key, hash) {
+        return;
+    }
+    ran.entry(profile.to_string())
+        .or_default()
+        .insert(key, hash.to_string());
+    write_ran(dir, &ran);
+}
+
+/// Drops what a profile, or with `None` every profile, ran of an extension:
+/// for one removed from a space, or from all of them.
+pub fn forget_run(dir: &Path, profile: Option<&str>) {
+    let mut ran = read_ran(dir);
+    let key = folder_key(dir);
+    let before = ran.clone();
+    for (name, folders) in ran.iter_mut() {
+        if profile.is_none_or(|profile| profile == name) {
+            folders.remove(&key);
+        }
+    }
+    ran.retain(|_, folders| !folders.is_empty());
+    if ran != before {
+        write_ran(dir, &ran);
+    }
+}
+
+/// Drops what is recorded for folders no longer installed, and for profiles
+/// that no longer have an extension: what a removal while Orbit was not
+/// looking, or an older Orbit, left behind.
+pub fn prune_runs() {
+    let Some(root) = root() else { return };
+    let marker = root.join(RAN_FILE);
+    let ran = read_ran(&marker);
+    let installed = installed_dirs();
+    let pruned = pruned(ran.clone(), |profile, key| {
+        installed
+            .iter()
+            .find(|dir| folder_key(dir) == key)
+            .is_some_and(|dir| members(dir).contains_key(profile))
+    });
+    if pruned != ran {
+        write_ran(&marker, &pruned);
+    }
+}
+
+fn pruned(mut ran: Ran, keep: impl Fn(&str, &str) -> bool) -> Ran {
+    for (profile, folders) in ran.iter_mut() {
+        folders.retain(|key, _| keep(profile, key));
+    }
+    ran.retain(|_, folders| !folders.is_empty());
+    ran
+}
+
+fn write_ran(dir: &Path, ran: &Ran) {
+    let Some(path) = ran_path(dir) else { return };
+    let text = serde_json::to_string_pretty(ran).unwrap_or_default();
+    if let Err(error) = crate::prefs::write_atomic(&path, text.as_bytes()) {
+        log::warn!("could not save which extensions each space runs: {error}");
+    }
 }
 
 /// Every extension's [`Members`] in the folder `dir` is in, by folder.
@@ -1410,6 +1578,7 @@ pub fn uninstall(dir: &Path) {
     if is_ours {
         // First: a folder that stays behind is then ignored.
         forget_install(dir);
+        forget_run(dir, None);
         if let Err(error) = fs::remove_dir_all(dir) {
             log::warn!("could not delete {}: {error}", dir.display());
         }
@@ -1574,6 +1743,23 @@ impl Replacement {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_worker_turned_module_starts_another_way() {
+        let dir = scratch("worker-launch");
+        let write = |manifest: &str| fs::write(dir.join("manifest.json"), manifest).unwrap();
+        write(r#"{"background":{"service_worker":"orbit_worker.js"}}"#);
+        let classic = worker_launch(&dir);
+        write(r#"{"background":{"service_worker":"orbit_worker.js","type":"module"}}"#);
+        let module = worker_launch(&dir);
+        assert!(classic.is_some() && module.is_some());
+        assert_ne!(classic, module);
+        write(r#"{"background":{"service_worker":"w/orbit_worker.js","type":"module"}}"#);
+        assert_ne!(worker_launch(&dir), module);
+        write(r#"{"name":"no worker"}"#);
+        assert_eq!(worker_launch(&dir), None);
+        fs::remove_dir_all(&dir).ok();
+    }
+
     fn scratch(name: &str) -> PathBuf {
         // Tests run side by side and several share a name, so each call gets
         // a folder of its own.
@@ -1583,6 +1769,156 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_profile_with_no_record_counts_as_changed() {
+        let ran = Ran::new();
+        assert!(is_changed(&ran, "profile-work", "abc", "h1"));
+    }
+
+    /// Notes a profile as running the folder as it is now.
+    fn note_now(dir: &Path, profile: &str) {
+        note_run(dir, profile, &fingerprint(dir).unwrap());
+    }
+
+    #[test]
+    fn a_change_is_seen_once_per_profile() {
+        let root = scratch("ran");
+        let dir = root.join("abc");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), r#"{"version":"1.0"}"#).unwrap();
+        assert!(changed_since_run(&dir, "profile-work"));
+        note_now(&dir, "profile-work");
+        assert!(!changed_since_run(&dir, "profile-work"));
+        // Each profile keeps its own record.
+        assert!(changed_since_run(&dir, MAIN_PROFILE));
+
+        // An update, or Orbit's own change to the manifest.
+        fs::write(dir.join("manifest.json"), r#"{"version":"1.1"}"#).unwrap();
+        assert!(changed_since_run(&dir, "profile-work"));
+        note_now(&dir, "profile-work");
+        assert!(!changed_since_run(&dir, "profile-work"));
+    }
+
+    #[test]
+    fn what_is_noted_is_what_was_started_not_what_is_there_now() {
+        let root = scratch("ran-asked");
+        let dir = root.join("abc");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), r#"{"version":"1.0"}"#).unwrap();
+        let started = fingerprint(&dir).unwrap();
+        // An update lands while the restart is under way.
+        fs::write(dir.join("manifest.json"), r#"{"version":"1.1"}"#).unwrap();
+        note_run(&dir, "profile-work", &started);
+        assert!(changed_since_run(&dir, "profile-work"));
+    }
+
+    #[test]
+    fn orbit_s_own_files_count_as_a_change() {
+        let root = scratch("ran-bridge");
+        let dir = root.join("abc");
+        fs::create_dir_all(dir.join("js")).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{"background":{"service_worker":"js/orbit_worker.js"}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("js/orbit_worker.js"), "// Orbit's bridge 1\n").unwrap();
+        write_bridge(&dir).unwrap();
+        note_now(&dir, "profile-work");
+        assert!(!changed_since_run(&dir, "profile-work"));
+
+        // A new shim, from a new Orbit, with the manifest as it was.
+        fs::write(dir.join("orbit_bridge/shim.js"), "// another shim").unwrap();
+        assert!(changed_since_run(&dir, "profile-work"));
+        note_now(&dir, "profile-work");
+
+        fs::write(dir.join("orbit_bridge/host.js"), "// another host").unwrap();
+        assert!(changed_since_run(&dir, "profile-work"));
+        note_now(&dir, "profile-work");
+
+        // The wrapper's first line, which `restamp_worker` changes.
+        fs::write(dir.join("js/orbit_worker.js"), "// Orbit's bridge 2\n").unwrap();
+        assert!(changed_since_run(&dir, "profile-work"));
+        note_now(&dir, "profile-work");
+
+        // The extension's own files are the manifest's to announce.
+        fs::write(dir.join("js/bg.js"), "work()").unwrap();
+        assert!(!changed_since_run(&dir, "profile-work"));
+    }
+
+    #[test]
+    fn parts_do_not_run_together() {
+        let root = scratch("ran-parts");
+        let (a, b) = (root.join("a"), root.join("b"));
+        for dir in [&a, &b] {
+            fs::create_dir_all(dir.join(BRIDGE_DIR)).unwrap();
+        }
+        fs::write(a.join("manifest.json"), "{}x").unwrap();
+        fs::write(b.join("manifest.json"), "{}").unwrap();
+        fs::write(b.join("orbit_bridge/shim.js"), "x").unwrap();
+        assert_ne!(fingerprint(&a), fingerprint(&b));
+    }
+
+    #[test]
+    fn the_record_outlives_an_update_of_the_folder() {
+        let root = scratch("ran-update");
+        let dir = root.join("abc");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), "{}").unwrap();
+        note_now(&dir, "profile-work");
+        fs::remove_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), "{}").unwrap();
+        assert!(!changed_since_run(&dir, "profile-work"));
+    }
+
+    #[test]
+    fn an_unreadable_folder_is_not_restarted() {
+        let root = scratch("ran-missing");
+        assert!(!changed_since_run(&root.join("gone"), "profile-work"));
+    }
+
+    #[test]
+    fn a_removal_forgets_what_was_run() {
+        let root = scratch("ran-forget");
+        let (dir, other) = (root.join("abc"), root.join("def"));
+        for dir in [&dir, &other] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("manifest.json"), "{}").unwrap();
+            note_now(dir, "profile-work");
+            note_now(dir, MAIN_PROFILE);
+        }
+        // Out of one space.
+        forget_run(&dir, Some("profile-work"));
+        assert!(changed_since_run(&dir, "profile-work"));
+        assert!(!changed_since_run(&dir, MAIN_PROFILE));
+        // Out of all of them.
+        forget_run(&dir, None);
+        assert!(changed_since_run(&dir, MAIN_PROFILE));
+        assert!(!changed_since_run(&other, "profile-work"));
+        let ran = read_ran(&dir);
+        assert!(ran.values().all(|folders| !folders.contains_key("abc")));
+    }
+
+    #[test]
+    fn pruning_keeps_only_members_that_are_installed() {
+        let mut ran = Ran::new();
+        ran.entry("profile-work".into())
+            .or_default()
+            .insert("abc".into(), "h".into());
+        ran.entry("profile-gone".into())
+            .or_default()
+            .insert("abc".into(), "h".into());
+        ran.entry(MAIN_PROFILE.into())
+            .or_default()
+            .insert("removed".into(), "h".into());
+        let kept = pruned(ran, |profile, key| {
+            profile == "profile-work" && key == "abc"
+        });
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept["profile-work"]["abc"], "h");
     }
 
     #[test]

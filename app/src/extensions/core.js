@@ -33,6 +33,29 @@ window.__orbitSetEnabled = async (id, enabled) => {
   toBrowser({ enabled: id, on: enabled });
 };
 
+// Off, then on: Chromium drops the extension's service worker and registers
+// the one its files name now, which nothing else makes it do in this profile.
+// One at a time, in order, so the second never overtakes the first. It always
+// answers, with whether the extension is on now, so the browser never waits
+// on one that failed half way.
+window.__orbitRestart = async (id) => {
+  let error;
+  try {
+    await chrome.management.setEnabled(id, false);
+    await chrome.management.setEnabled(id, true);
+  } catch (failure) {
+    error = String(failure?.message ?? failure);
+  } finally {
+    let on = false;
+    try {
+      on = (await chrome.management.get(id)).enabled;
+    } catch (failure) {
+      error ??= String(failure?.message ?? failure);
+    }
+    toBrowser({ enabled: id, on, restarted: true, ...(error ? { error } : {}) });
+  }
+};
+
 window.__orbitHistory = async (text, startTime, maxResults) => {
   const items = await chrome.history.search({ text, startTime, maxResults });
   for (let at = 0; at < items.length; at += HISTORY_LINE) {
