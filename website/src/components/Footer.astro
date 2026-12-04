@@ -1,10 +1,11 @@
 ---
-// The privacy page, and where to write: nothing else. No person and no
-// company is named here or anywhere on the site, on purpose.
-import { EMAIL } from '../data/site';
+// The pages in NAV, the privacy page, and where to write: nothing else. No
+// person and no company is named here or anywhere on the site, on purpose.
+import { EMAIL, NAV } from '../data/site';
 ---
 
 <footer>
+  {NAV.map(({ href, label }) => <a href={href}>{label}</a>)}
   <a href="/privacy">Privacy</a>
   <a href={`mailto:${EMAIL}`}>{EMAIL}</a>
 </footer>

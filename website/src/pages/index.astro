@@ -2,7 +2,6 @@
 import Base from '../layouts/Base.astro';
 import Demo from '../components/Demo.astro';
 import Features from '../components/Features.astro';
-import KnownIssues from '../components/KnownIssues.astro';
 import { DOWNLOAD_URL, GITHUB, REQUIRES } from '../data/site';
 ---
 
@@ -12,13 +11,12 @@ import { DOWNLOAD_URL, GITHUB, REQUIRES } from '../data/site';
 >
   <main>
     <section class="hero">
-      <a class="beta" href="#known-issues">Beta</a>
+      <span class="beta">Beta</span>
       <h1 class="serif">The fast, quiet browser</h1>
     </section>
 
     <Demo />
     <Features />
-    <KnownIssues />
 
     <section id="download" class="closing">
       <img src="/mark.svg" alt="" width="132" height="97" loading="lazy" />
@@ -26,7 +24,6 @@ import { DOWNLOAD_URL, GITHUB, REQUIRES } from '../data/site';
       <p>{GITHUB ? 'Free and open source.' : 'Free.'} {REQUIRES}.</p>
       <p class="get">
         <a class="button" href={DOWNLOAD_URL ?? '#download'}>Download for Mac</a>
-        <a class="beta" href="#known-issues">Beta</a>
       </p>
     </section>
   </main>

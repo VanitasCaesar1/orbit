@@ -12,16 +12,17 @@ const entries = await Promise.all(
 <Doc
   title="Changelog"
   description="What changed in Orbit, version by version."
-  lede="What changed in Orbit, version by version, newest first."
+  lede="What changed in Orbit, version by version, newest first. Orbit updates itself, so the version at the top is the one you have once it restarts."
 >
   {
-    entries.map(({ version, date, Content }) => (
+    entries.map(({ version, title, date, Content }) => (
       <article class="release" id={version}>
         <header>
-          <h2>{version}</h2>
+          <a class="version" href={`#${version}`}>{version}</a>
           {date ? <time datetime={date.toISOString().slice(0, 10)}>{day.format(date)}</time> : <span class="badge">Not released yet</span>}
         </header>
         <div>
+          <h2>{title}</h2>
           <Content />
         </div>
       </article>

@@ -92,14 +92,33 @@ h1, h2, h3, p { margin: 0; }
 .button:hover { background: #fff; color: var(--bg); }
 .button.small { padding: 6px 13px; font-size: 14px; border-radius: 8px; }
 
-/* Header: no bar and no line, only what is in it */
+/* Header: no bar and no line, only what is in it. It stays at the top of the
+   window, out of the way while the page is scrolled down and back as soon
+   as it is scrolled up (scripts/header.ts). */
+
+:root { --header-space: 76px; }
+html.header-away { --header-space: 0px; }
 
 .site-header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
   display: flex;
   align-items: center;
   gap: 28px;
   height: 76px;
+  transition: translate 0.3s ease-out;
 }
+/* The page's ground behind it, the window's whole width, so nothing shows
+   through on either side as the page goes under it. */
+.site-header::before {
+  content: '';
+  position: absolute;
+  inset: 0 calc(50% - 50vw);
+  z-index: -1;
+  background: var(--bg);
+}
+.site-header.away { translate: 0 -100%; }
 
 .brand {
   display: flex;
@@ -125,8 +144,7 @@ h1, h2, h3, p { margin: 0; }
 
 .hero { padding: 72px 0 44px; }
 
-/* "Beta", in the hero and by the download button: a quiet pill that leads to
-   the known issues. */
+/* "Beta", above the headline: a quiet pill. */
 .beta {
   display: inline-block;
   padding: 2px 10px;
@@ -137,7 +155,6 @@ h1, h2, h3, p { margin: 0; }
   font-weight: 500;
   line-height: 1.5;
 }
-.beta:hover { color: var(--fg); }
 .hero .beta { margin-bottom: 20px; }
 
 .hero h1 {
@@ -182,15 +199,18 @@ footer a:hover { color: var(--fg); }
 
 @media (max-width: 620px) {
   :root { --gutter: 14px; --inset: 6px; }
+  :root { --header-space: 64px; }
+  html.header-away { --header-space: 0px; }
   .site-header { height: 64px; }
   /* Only GitHub stays, beside Download: the rest is in the footer. */
   .site-header { gap: 18px; }
   .site-header nav { gap: 18px; }
-  .site-header nav a:not(.github) { display: none; }
+  @media (max-width: 389px) { .site-header nav a:not(.github) { display: none; } }
   .closing h2 { font-size: 40px; }
   footer { flex-wrap: wrap; gap: 10px 20px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
+  .site-header { transition: none; }
 }

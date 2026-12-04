@@ -21,7 +21,7 @@ npm run check      # types, in .astro and .ts files
 
 | | |
 |---|---|
-| `src/pages/` | A file per page: `index.astro`, `privacy.astro`, and `404.astro` for an address that leads nowhere. The roadmap and the changelog are put away until the full release, as `_roadmap.astro` and `_changelog.astro`: Astro builds no page from a file whose name starts with an underscore. `NAV` in `src/data/site.ts` says how to bring them back. |
+| `src/pages/` | A file per page: `index.astro`, `privacy.astro`, and `404.astro` for an address that leads nowhere. `changelog.astro` lists the versions in `src/content/changelog/`. The roadmap is put away until the full release, as `_roadmap.astro`: Astro builds no page from a file whose name starts with an underscore. `NAV` in `src/data/site.ts` says how to bring it back. |
 | `src/layouts/` | `Base.astro` is the head, header and footer of every page. `Doc.astro` is a page of text on top of it. |
 | `src/components/` | The pieces of the front page: `Demo`, `Features`, `Bento` (and two of its tiles, `SplitTile` and `PeekTile`), `KnownIssues`, and `Icon`, `Header`, `Footer`. |
 | `src/content/changelog/` | A Markdown file per version. |
@@ -42,7 +42,10 @@ as light as that was. What keeps it so:
   `astro.config.mjs`), so one request draws it.
 - Icons are drawn into the HTML when the site is built (`Icon.astro`).
 - The only script of ours that draws anything is the demo's, and only the
-  front page loads it. The one that counts visits waits for the page to be idle.
+  front page loads it. Besides it there is one that slides the header out of
+  the way as the page is scrolled down and back as it is scrolled up
+  (`src/scripts/header.ts`), a class on an element and no more. The one that
+  counts visits waits for the page to be idle.
   Astro adds a small one that fetches a page when the pointer is on a link to
   it (`prefetch`), so the next page is already there on the click.
 - The demo's room is kept in CSS before its script has drawn it
@@ -118,9 +121,10 @@ timings are in `demo.css`, and `--ease` there is the curve they share.
   and Dia on one in daily use, because those two cannot be given an empty one
   from a script. The page does not say so; docs/benchmarks/README.md does.
   Measuring them on fresh accounts would make it like for like.
-- The beta's known issues (`KnownIssues.astro`) are kept by hand: take a line
-  out when the browser has it, and the section and the Beta labels at the
-  full release. The app's Help menu links to `/#known-issues`.
+- The known issues section is gone from the front page, but the app's
+  Help › Known Issues still opens `/#known-issues`, which now lands at the top
+  of the front page. Take the menu item out of the app, and the Beta label
+  above the headline at the full release.
 
 ## Counting visits
 

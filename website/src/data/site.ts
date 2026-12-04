@@ -24,8 +24,8 @@ export const POSTHOG: { key: string; host: string } | null = {
 
 export const REQUIRES = 'macOS 13 or later, on a Mac with Apple silicon';
 
-// The roadmap and the changelog are put away until the full release: their
-// pages are `_roadmap.astro` and `_changelog.astro`, which Astro leaves
-// unbuilt for the underscore. To bring them back, rename the files, and add
-// { href: '/roadmap', label: 'Roadmap' } and its like here and in the footer.
-export const NAV: { href: string; label: string }[] = [];
+// The pages linked from the header and the footer. The roadmap is put away
+// until the full release: its page is `_roadmap.astro`, which Astro leaves
+// unbuilt for the underscore. To bring it back, rename the file and add
+// { href: '/roadmap', label: 'Roadmap' } here.
+export const NAV: { href: string; label: string }[] = [{ href: '/changelog', label: 'Changelog' }];
