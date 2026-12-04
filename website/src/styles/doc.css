@@ -3,6 +3,8 @@
 /* As wide as the header, so the page lines up with it. */
 .doc { width: min(var(--column), 100% - 2 * var(--inset)); margin: 0 auto; padding: 120px 0 96px; }
 .doc h1 { font-size: 52px; line-height: 1.05; letter-spacing: -0.025em; }
+/* The download after a page of text: the page's own bottom space is enough. */
+.doc + .closing { padding-top: 32px; }
 .doc .lede { max-width: 720px; margin: 12px 0 48px; color: var(--muted); font-size: 18px; line-height: 1.5; }
 .doc ul { margin: 0; padding: 0; list-style: none; }
 .doc li { padding: 10px 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 15px; }

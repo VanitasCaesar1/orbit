@@ -18,4 +18,5 @@ const { title, description, lede } = Astro.props;
     <p class="lede">{lede}</p>
     <slot />
   </main>
+  <slot name="after" />
 </Base>

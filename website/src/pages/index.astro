@@ -2,7 +2,8 @@
 import Base from '../layouts/Base.astro';
 import Demo from '../components/Demo.astro';
 import Features from '../components/Features.astro';
-import { DOWNLOAD_URL, GITHUB, REQUIRES } from '../data/site';
+import GetOrbit from '../components/GetOrbit.astro';
+import { GITHUB } from '../data/site';
 ---
 
 <Base
@@ -18,13 +19,6 @@ import { DOWNLOAD_URL, GITHUB, REQUIRES } from '../data/site';
     <Demo />
     <Features />
 
-    <section id="download" class="closing">
-      <img src="/mark.svg" alt="" width="132" height="97" loading="lazy" />
-      <h2 class="serif">Get Orbit</h2>
-      <p>{GITHUB ? 'Free and open source.' : 'Free.'} {REQUIRES}.</p>
-      <p class="get">
-        <a class="button" href={DOWNLOAD_URL ?? '#download'}>Download for Mac</a>
-      </p>
-    </section>
+    <GetOrbit />
   </main>
 </Base>

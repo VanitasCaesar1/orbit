@@ -1,5 +1,6 @@
 ---
 import { render } from 'astro:content';
+import GetOrbit from '../components/GetOrbit.astro';
 import Doc from '../layouts/Doc.astro';
 import { releases } from '../lib/releases';
 
@@ -28,4 +29,5 @@ const entries = await Promise.all(
       </article>
     ))
   }
+  <GetOrbit slot="after" />
 </Doc>

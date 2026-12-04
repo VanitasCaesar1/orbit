@@ -1,0 +1,14 @@
+---
+// The download, at the end of the front page and of the changelog. The
+// header's Download button leads here (/#download on the front page).
+import { DOWNLOAD_URL, GITHUB, REQUIRES } from '../data/site';
+---
+
+<section id="download" class="closing">
+  <img src="/mark.svg" alt="" width="132" height="97" loading="lazy" />
+  <h2 class="serif">Get Orbit</h2>
+  <p>{GITHUB ? 'Free and open source.' : 'Free.'} {REQUIRES}.</p>
+  <p class="get">
+    <a class="button" href={DOWNLOAD_URL ?? '#download'}>Download for Mac</a>
+  </p>
+</section>
