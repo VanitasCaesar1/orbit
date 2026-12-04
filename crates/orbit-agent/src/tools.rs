@@ -68,7 +68,7 @@ fn object(properties: Value, required: &[&str]) -> Value {
 fn tab() -> Value {
     json!({
         "type": "string",
-        "description": "A tab id from `tabs` or `open`, such as \"w2-t14\". Leave it out for the tab showing in your window.",
+        "description": "A tab id from `tabs` or `open`, such as \"t14\". Leave it out for your current tab: the one you opened or acted on last.",
     })
 }
 
@@ -84,11 +84,11 @@ fn element() -> Value {
 pub const INSTRUCTIONS: &str = "\
 Orbit is the person's web browser. These tools let you use it.
 
-- You work in a window of your own, which Orbit opens the first time you call `open`. The person can watch it: a strip at its top says what you are doing, and a cursor shows where you click. If they close it, those calls answer `stopped` from then on.
+- You work in a window of your own, which Orbit opens the first time you call `open`. The person can watch it: a strip at its top says what you are doing, and a cursor shows where you click. Each tab you open shows in a row of tabs; the window follows you from tab to tab unless the person chooses to look at another, and they may close any of them. If they close the window while you work, those calls answer `stopped` from then on; if they close it after you `release`, your next `open` opens a new window.
 - If the person presses Take over (or Esc) in your window, calls that use it answer `paused` until they press Hand back. Tell them what you were doing and wait; take a new snapshot when you go on.
 - The loop: `snapshot` gives the page as a list of elements with refs such as e12. Act on a ref with `click`, `type`, `select`, `hover` or `scroll`, then take a new `snapshot` to see what changed. Refs from before a page changed answer `stale_ref`.
 - `read` gives a page's text, for reading rather than acting. `screenshot` shows how it looks.
-- You start in the Agents space, which is signed in nowhere. `spaces` lists the person's other spaces that you may use; `switch_space` moves your window into one, signed in as the person is there. A space marked `ask` asks the person first.
+- You start in the Agents space, which is signed in nowhere. `spaces` lists the person's other spaces that you may use; `switch_space` takes you into one: the tabs you open from then on are signed in as the person is there. Your tabs so far stay open, in the spaces they were opened in, and keep working by id. A space marked `ask` asks the person first; if they allow it once, that lasts until you switch to another space.
 - Call `release` when your task is finished.
 - Orbit leaves password and card fields out of snapshots. Don't ask the person for passwords; ask them to sign in themselves in your window.";
 
@@ -97,12 +97,12 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "open",
         title: "Open a page",
-        description: "Opens an address in your window, in a new tab unless new_tab is false. The first call opens your window. Answers with the tab's id.",
+        description: "Opens an address in your window, in a new tab unless new_tab is false: then in your current tab, if that is in the space your new tabs go in, and in a new tab otherwise. The first call opens your window. Answers with the tab's id.",
         input: || {
             object(
                 json!({
                     "url": { "type": "string", "description": "The address, such as https://example.com." },
-                    "new_tab": { "type": "boolean", "default": true, "description": "Open in a new tab, or in the tab showing." },
+                    "new_tab": { "type": "boolean", "default": true, "description": "Open in a new tab, or in your current tab." },
                 }),
                 &["url"],
             )
@@ -113,7 +113,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "tabs",
         title: "List tabs",
-        description: "The tabs in your window. Each has an id, a title, an address, whether it is loading, and which one shows.",
+        description: "The tabs in your window, from every space you have been in. Each has an id, the space it is in, a title, an address, whether it is loading, whether it is your current tab, and whether it is the one the person is looking at.",
         input: || object(json!({}), &[]),
         read_only: true,
         asks_the_person: false,
@@ -188,7 +188,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "type",
         title: "Type text",
-        description: "Types text into a field, or into whatever has focus if no ref is given.",
+        description: "Types text into a field, or into whatever has focus if no ref is given. The text is written as it is, tabs and line breaks included. With table, each tab presses Tab and each line break presses Enter instead, which fills a spreadsheet's cells across and down from the one selected, a whole table in one call: only for a spreadsheet, since elsewhere Tab and Enter move focus and send.",
         input: || {
             object(
                 json!({
@@ -196,6 +196,7 @@ pub static TOOLS: &[Tool] = &[
                     "text": { "type": "string" },
                     "clear": { "type": "boolean", "default": false, "description": "Empty the field first." },
                     "submit": { "type": "boolean", "default": false, "description": "Press Enter afterwards." },
+                    "table": { "type": "boolean", "default": false, "description": "Type tab-separated lines as a table into a spreadsheet: Tab between cells, Enter between rows." },
                 }),
                 &["text"],
             )
@@ -303,7 +304,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "spaces",
         title: "List spaces",
-        description: "The person's spaces that you may use, each marked allowed or ask, and which one your window is in.",
+        description: "The person's spaces that you may use, each marked allowed or ask, and which one you are in: where the tabs you open go.",
         input: || object(json!({}), &[]),
         read_only: true,
         asks_the_person: false,
@@ -311,7 +312,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "switch_space",
         title: "Switch space",
-        description: "Moves your window into one of the person's spaces, where you are signed in as they are. A space marked ask asks them first, saying your reason.",
+        description: "Takes you into one of the person's spaces: the tabs you open from then on go there, signed in as they are. Your earlier tabs stay open in your window and keep working by id. A space marked ask asks them first, saying your reason; allowed once, it lasts until you switch to another space.",
         input: || {
             object(
                 json!({
@@ -327,7 +328,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "release",
         title: "Finish",
-        description: "Tells Orbit you are done. Call it when your task is finished.",
+        description: "Tells Orbit you are done. Call it when your task is finished. If the person asks for more afterwards, carry on: `open` opens a new window if they closed yours.",
         input: || {
             object(
                 json!({

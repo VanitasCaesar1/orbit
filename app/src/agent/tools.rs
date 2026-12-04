@@ -15,7 +15,7 @@ use super::{
     snapshot::Snapshot,
     Agents, Live,
 };
-use crate::browser::{BrowserWindow, Go, WindowStart};
+use crate::browser::{agent_tabs::Closer, BrowserWindow, Go, WindowStart};
 
 /// How long a page that was just opened gets to give its DevTools target.
 const TARGET_TRIES: u32 = 80;
@@ -42,9 +42,32 @@ pub struct TabRefs {
 
 /// Runs `request`, one of the tools that takes a window, and answers it.
 pub fn start(connection: u64, request: Request, cx: &mut App) {
-    if let Err(stopped) = may_act(connection, cx) {
+    let releases = request.method == "release";
+    if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+        super::renew_calls(agent);
+    }
+    // Listing tabs and saying it is done touch no page: a call called off
+    // earlier is no reason to refuse them.
+    let checked = match request.method.as_str() {
+        "tabs" | "release" => {
+            refuse_if_stopped(connection, cx).and_then(|()| super::check_space(connection, cx))
+        }
+        _ => may_act(connection, cx).map(|_| ()),
+    };
+    if let Err(stopped) = checked {
         super::reply(connection, request.id, Err(stopped), cx);
         return;
+    }
+    // Any call but `release` is a new task: from now on, closing its window
+    // stops it again. Counted, so that a close while any call is on the way
+    // stops it whatever came last.
+    // `release` does nothing on the way, so it is not counted: a call
+    // after it, before it has answered, still finds none on the way.
+    if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+        agent.released = releases;
+        if !releases {
+            agent.in_flight += 1;
+        }
     }
     says(connection, doing(&request.method), cx);
     let asked = asked(&request.method, &request.params);
@@ -53,7 +76,9 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
     cx.spawn(async move |cx| {
         let outcome = run(connection, &request.method, &request.params, cx).await;
         cx.update(|cx| {
-            says(connection, "Idle", cx);
+            if done(connection, releases, cx) {
+                says(connection, "Idle", cx);
+            }
             // The first call is what opens the window, so it is listed
             // only now.
             let listed = listed.or_else(|| lists(connection, &asked, cx));
@@ -62,6 +87,42 @@ pub fn start(connection: u64, request: Request, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// One of an agent's calls is answered. Says whether that was the last on
+/// the way, and if so, the tabs it worked in out of sight stop being drawn.
+///
+/// A window found closed here was closed while this call was on the way:
+/// that stops the agent, as during any task, unless the call was `release`
+/// and nothing else was on the way. Settled now, when it happened, not when
+/// a later call finds the window gone.
+fn done(connection: u64, releases: bool, cx: &mut App) -> bool {
+    let (window, idle) = {
+        let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) else {
+            return true;
+        };
+        if !releases {
+            agent.in_flight = agent.in_flight.saturating_sub(1);
+        }
+        (agent.window, agent.in_flight == 0)
+    };
+    let open = window.is_some_and(|window| {
+        window
+            .update(cx, |this, _, cx| {
+                if idle {
+                    this.agent_calls_done(cx);
+                }
+            })
+            .is_ok()
+    });
+    let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) else {
+        return true;
+    };
+    if window.is_some() && !open && !(releases && agent.in_flight == 0) {
+        agent.stopped = true;
+    }
+    super::renew_calls(agent);
+    agent.in_flight == 0
 }
 
 /// A call as the console in the agent's window shows it: the tool, and what
@@ -181,7 +242,10 @@ fn may_act(connection: u64, cx: &mut App) -> Result<Live, Error> {
     refuse_if_stopped(connection, cx)?;
     super::check_space(connection, cx)?;
     let agent = cx.global::<Agents>().agents.get(&connection);
-    agent.map(|agent| agent.live.clone()).ok_or_else(gone)
+    let live = agent.map(|agent| agent.live.clone()).ok_or_else(gone)?;
+    // Called off while it was on its way: not done, here either.
+    live.check()?;
+    Ok(live)
 }
 
 /// [`may_act`], from a call's task.
@@ -203,9 +267,25 @@ fn acting_on(connection: u64, tab: u64, cx: &mut AsyncApp) -> Result<Live, Error
                 .and_then(|tab| this.agent_tab_address(tab, cx))
         })
         .map_err(|_| no_window())?
-        .ok_or_else(no_tab)?;
+        .ok_or_else(|| missing_tab(window, Some(tab), cx))?;
     refuse_own_page(&address)?;
+    may_act_in(connection, window, tab, cx)?;
     Ok(live)
+}
+
+/// Whether the space `tab` is in still lets the agent act there: the one
+/// the tab is in, which need not be where its new tabs go.
+fn may_act_in(
+    connection: u64,
+    window: WindowHandle<BrowserWindow>,
+    tab: u64,
+    cx: &mut AsyncApp,
+) -> Result<(), Error> {
+    let space = window
+        .update(cx, |this, _, _| this.agent_tab_space(tab))
+        .map_err(|_| no_window())?
+        .map_err(|_| missing_tab(window, Some(tab), cx))?;
+    cx.update(|cx| super::check_tab_space(connection, tab, space, cx))
 }
 
 /// Refuses an agent whose window the person has taken over, with the button
@@ -231,19 +311,59 @@ fn refuse_if_stopped(connection: u64, cx: &mut App) -> Result<(), Error> {
     };
     match window.update(cx, |this, _, _| this.agent_is_paused()) {
         Ok(false) => Ok(()),
-        Ok(true) => Err(Error::new(
-            code::PAUSED,
-            "The person has taken over your window and is using it. Tell them what you were \
-             doing, and wait until they hand it back. Then take a new snapshot before you go \
-             on: they may have changed the page.",
-        )),
+        Ok(true) => Err(taken_over()),
         Err(_) => {
-            if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
-                agent.stopped = true;
+            let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) else {
+                return Err(gone());
+            };
+            // Closed after the agent said it was done, with no call on the
+            // way: that ends the task, not the agent. It starts again with
+            // no window, as at first, and nothing from before: no space it
+            // was let into, no notice about one, nothing still to be done.
+            // Found out by a call on its way, the close came during a task.
+            if agent.released && agent.in_flight == 0 {
+                agent.window = None;
+                agent.refs.clear();
+                agent.in_space = None;
+                agent.entries.clear();
+                agent.notice = None;
+                agent.live.end();
+                agent.live = super::Live::new();
+                return Ok(());
             }
+            agent.stopped = true;
             Err(closed())
         }
     }
+}
+
+/// A call waiting for the person to answer a question is not on its way to
+/// a page: while it waits, it does not count among the agent's calls, so a
+/// question left unanswered does not keep calls called off for good (see
+/// [`super::renew_calls`]).
+fn waits_on_person(connection: u64, waiting: bool, cx: &mut App) {
+    if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
+        match waiting {
+            true => {
+                agent.in_flight = agent.in_flight.saturating_sub(1);
+                // A task is still under way while it waits: a `release`
+                // sent alongside does not make a close then a finished one.
+                agent.released = false;
+                super::renew_calls(agent);
+            }
+            false => agent.in_flight += 1,
+        }
+    }
+}
+
+/// What a call answers while the person has the window.
+fn taken_over() -> Error {
+    Error::new(
+        code::PAUSED,
+        "The person has taken over your window and is using it. Tell them what you were \
+         doing, and wait until they hand it back. Then take a new snapshot before you go on: \
+         they may have changed the page.",
+    )
 }
 
 /// What the strip says while a tool runs.
@@ -293,7 +413,9 @@ async fn points(
 ) -> Result<Live, Error> {
     if let Some(window) = cx.update(|cx| window_of(connection, cx)) {
         window
-            .update(cx, |this, _, cx| this.agent_points(at.0, at.1, clicks, cx))
+            .update(cx, |this, _, cx| {
+                this.agent_points(tab, at.0, at.1, clicks, cx)
+            })
             .ok();
         cx.background_executor().timer(crate::browser::GLIDE).await;
     }
@@ -338,6 +460,7 @@ async fn run(
         "read" => {
             let (tab, target) = page_of(connection, params, cx).await?;
             let text = off_main(cx, move || attach(&target)?.read().map_err(failed)).await?;
+            acting_on(connection, tab, cx)?;
             Ok(json!({ "text": text, "tab": tab_name(tab) }))
         }
         "click" => click(connection, params, cx).await,
@@ -378,7 +501,7 @@ fn window_of(connection: u64, cx: &mut App) -> Option<WindowHandle<BrowserWindow
 fn no_window() -> Error {
     Error::new(
         code::FAILED,
-        "You have no window yet. Call `open` with an address first.",
+        "You have no window open. Call `open` with an address to open one.",
     )
 }
 
@@ -456,7 +579,8 @@ async fn switch_space(connection: u64, params: &Value, cx: &mut AsyncApp) -> Res
             .map_err(|_| no_window())?;
         cx.update(|cx| super::note_space(connection, None, cx));
         return Ok(json!({
-            "text": "Your window is back in the Agents space, signed in nowhere.",
+            "text": "You are back in the Agents space: tabs you open from here are signed in \
+                     nowhere. Your tabs in other spaces stay open in your window.",
             "current": "agents",
         }));
     }
@@ -484,7 +608,12 @@ async fn switch_space(connection: u64, params: &Value, cx: &mut AsyncApp) -> Res
                 })
                 .map_err(|_| no_window())?;
             let said = match asked {
-                Some(heard) => heard.await.unwrap_or(Grant::No),
+                Some(heard) => {
+                    cx.update(|cx| waits_on_person(connection, true, cx));
+                    let said = heard.await.unwrap_or(Grant::No);
+                    cx.update(|cx| waits_on_person(connection, false, cx));
+                    said
+                }
                 None => Grant::No,
             };
             match said {
@@ -522,9 +651,10 @@ async fn switch_space(connection: u64, params: &Value, cx: &mut AsyncApp) -> Res
     cx.update(|cx| super::note_space(connection, Some((space.id, entry)), cx));
     Ok(json!({
         "text": format!(
-            "Your window is now in {}. Tabs you open from here are signed in as the person is \
-             there, so take care: do only what they asked. Your earlier tabs stayed in the \
-             space you came from.",
+            "You are now in {}: tabs you open from here go there, signed in as the person is \
+             there, so take care: do only what they asked. Your earlier tabs stay open in your \
+             window, in the spaces they were opened in, and you can still use them by id; \
+             `tabs` says which space each is in.",
             space.name
         ),
         "current": space.id.to_string(),
@@ -560,6 +690,56 @@ fn no_tab() -> Error {
         code::FAILED,
         "There is no such tab in your window. `tabs` lists the ones you have.",
     )
+}
+
+/// Why the tab a call named is not there: the person closed it, or there
+/// is no such tab.
+fn missing_tab(
+    window: WindowHandle<BrowserWindow>,
+    named: Option<u64>,
+    cx: &mut AsyncApp,
+) -> Error {
+    let closed_by = named.and_then(|tab| {
+        window
+            .update(cx, |this, _, _| this.agent_tab_closed_by(tab))
+            .ok()
+            .flatten()
+    });
+    // A call naming no tab, after the agent's current one closed.
+    let lost = match named {
+        None => window
+            .update(cx, |this, _, _| this.agent_lost_tab())
+            .ok()
+            .flatten(),
+        Some(_) => None,
+    };
+    if let Some(tab) = lost {
+        return Error::new(
+            code::FAILED,
+            format!(
+                "{} closed, the tab you were working in, so this was not done anywhere. \
+                 `tabs` lists the ones left: name one with `tab`, or `open` an address.",
+                tab_name(tab)
+            ),
+        );
+    }
+    match (closed_by, named) {
+        (Some(Closer::Person), Some(tab)) => Error::new(
+            code::FAILED,
+            format!(
+                "The person closed {} in your window. `tabs` lists the ones left; open the address again if you still need it.",
+                tab_name(tab)
+            ),
+        ),
+        (Some(Closer::Page), Some(tab)) => Error::new(
+            code::FAILED,
+            format!(
+                "{} closed itself: the page in it closed its window, as a sign-in or payment window does when it is done. `tabs` lists the ones left.",
+                tab_name(tab)
+            ),
+        ),
+        _ => no_tab(),
+    }
 }
 
 /// An address an agent may open: the web, and nothing of the browser's own
@@ -610,10 +790,10 @@ async fn open(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Valu
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let window = cx.update(|cx| window_or_new(connection, cx))?;
-    // In the tab showing, what was there before is another document.
+    // In the agent's current tab, what was there before is another document.
     let before = match new_tab {
         true => None,
-        false => current_document(connection, cx).await,
+        false => current_document(connection, window, cx).await,
     };
     acting(connection, cx)?;
     let tab = window
@@ -650,7 +830,8 @@ async fn navigate(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
     let before = off_main(cx, move || attach(&target)?.document().map_err(failed))
         .await
         .ok();
-    acting(connection, cx)?;
+    // Its tab's space may have closed to it while the page was asked.
+    acting_on(connection, tab, cx)?;
     let went = window
         .update(cx, |this, window, cx| {
             let go = match (action, url.as_deref()) {
@@ -678,9 +859,18 @@ async fn navigate(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
     describe_tab(window, tab, "Now at", loaded, cx)
 }
 
-/// The document showing in the agent's tab, if it has a page to ask.
-async fn current_document(connection: u64, cx: &mut AsyncApp) -> Option<String> {
-    let (_, target) = page_of(connection, &Value::Null, cx).await.ok()?;
+/// The document in the tab `open` would reuse, if there is one and it has
+/// a page to ask. Any other tab is let alone: neither woken nor shown.
+async fn current_document(
+    connection: u64,
+    window: WindowHandle<BrowserWindow>,
+    cx: &mut AsyncApp,
+) -> Option<String> {
+    let tab = window
+        .update(cx, |this, _, _| this.agent_tab_to_reuse())
+        .ok()??;
+    let params = json!({ "tab": tab_name(tab) });
+    let (_, target) = page_of(connection, &params, cx).await.ok()?;
     off_main(cx, move || attach(&target)?.document().map_err(failed))
         .await
         .ok()
@@ -743,10 +933,9 @@ fn describe_tab(
     let tabs = window
         .update(cx, |this, _, cx| this.agent_tabs(cx))
         .map_err(|_| no_window())?;
-    let found = tabs
-        .iter()
-        .find(|listed| listed.id == tab)
-        .ok_or_else(no_tab)?;
+    let Some(found) = tabs.iter().find(|listed| listed.id == tab) else {
+        return Err(missing_tab(window, Some(tab), cx));
+    };
     let title = if found.title.is_empty() {
         "(no title)"
     } else {
@@ -761,20 +950,23 @@ fn describe_tab(
 
 fn tabs(connection: u64, cx: &mut AsyncApp) -> Result<Value, Error> {
     let Some(window) = cx.update(|cx| window_of(connection, cx)) else {
-        return Ok(json!({ "text": "You have no tabs yet. `open` an address.", "tabs": [] }));
+        return Ok(json!({ "text": "You have no tabs open. `open` an address.", "tabs": [] }));
     };
     let tabs = window
         .update(cx, |this, _, cx| this.agent_tabs(cx))
         .map_err(|_| no_window())?;
     if tabs.is_empty() {
-        return Ok(json!({ "text": "You have no tabs yet. `open` an address.", "tabs": [] }));
+        return Ok(json!({ "text": "You have no tabs open. `open` an address.", "tabs": [] }));
     }
     let lines: Vec<String> = tabs
         .iter()
         .map(|tab| {
             let mut marks = Vec::new();
+            if tab.current {
+                marks.push("current");
+            }
             if tab.showing {
-                marks.push("showing");
+                marks.push("the person is looking at it");
             }
             if tab.loading {
                 marks.push("loading");
@@ -788,7 +980,15 @@ fn tabs(connection: u64, cx: &mut AsyncApp) -> Result<Value, Error> {
             } else {
                 &tab.title
             };
-            format!("- {}{marks}: {title} — {}", tab_name(tab.id), tab.url)
+            let space = match &tab.space {
+                Some(space) => format!(" [in {space}]"),
+                None => String::new(),
+            };
+            format!(
+                "- {}{space}{marks}: {title} — {}",
+                tab_name(tab.id),
+                tab.url
+            )
         })
         .collect();
     let listed: Vec<Value> = tabs
@@ -796,14 +996,28 @@ fn tabs(connection: u64, cx: &mut AsyncApp) -> Result<Value, Error> {
         .map(|tab| {
             json!({
                 "id": tab_name(tab.id),
+                "space": tab.space.as_deref().unwrap_or("Agents"),
                 "title": tab.title,
                 "url": tab.url,
                 "loading": tab.loading,
                 "showing": tab.showing,
+                "current": tab.current,
             })
         })
         .collect();
-    Ok(json!({ "text": lines.join("\n"), "tabs": listed }))
+    let mut text = lines.join("\n");
+    // No current tab: it closed, or the agent closed it. Calls must name one.
+    if !tabs.iter().any(|tab| tab.current) {
+        text.push_str(
+            "\nYou have no current tab now, so name the one you mean with `tab`, or `open` an address.",
+        );
+    // The person chose to look at another tab than the agent's.
+    } else if tabs.iter().any(|tab| tab.showing && !tab.current) {
+        text.push_str(
+            "\nThe person is looking at another tab than your current one. Carry on: your calls still act on your current tab, or on the one you name.",
+        );
+    }
+    Ok(json!({ "text": text, "tabs": listed }))
 }
 
 fn close_tab(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value, Error> {
@@ -811,13 +1025,20 @@ fn close_tab(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<Value
         .update(|cx| window_of(connection, cx))
         .ok_or_else(no_window)?;
     let named = named_tab(params)?;
+    let tab = window
+        .update(cx, |this, _, _| this.agent_tab(named))
+        .map_err(|_| no_window())?
+        .ok_or_else(|| missing_tab(window, named, cx))?;
+    // Closing is acting too: not in a space it may no longer act in.
+    may_act_in(connection, window, tab, cx)?;
     let closed = window
         .update(cx, |this, window, cx| {
-            let tab = this.agent_tab(named)?;
             this.agent_close(tab, window, cx).then_some(tab)
         })
-        .map_err(|_| no_window())?
-        .ok_or_else(no_tab)?;
+        .map_err(|_| no_window())?;
+    let Some(closed) = closed else {
+        return Err(missing_tab(window, named, cx));
+    };
     forget_refs(connection, closed, cx);
     Ok(json!({ "text": format!("Closed {}.", tab_name(closed)) }))
 }
@@ -838,21 +1059,28 @@ async fn page_of(
     for _ in 0..TARGET_TRIES {
         acting(connection, cx)?;
         let found = window
-            .update(cx, |this, window, cx| {
+            .update(cx, |this, _, cx| {
                 let tab = this.agent_tab(named)?;
                 let address = this.agent_tab_address(tab, cx).unwrap_or_default();
-                if let Err(refused) = refuse_own_page(&address) {
-                    return Some(Err(refused));
-                }
-                let page = this.agent_page(tab, window, cx);
-                Some(Ok((tab, page.and_then(|page| page.read(cx).target_id()))))
+                Some(refuse_own_page(&address).map(|()| tab))
             })
             .map_err(|_| no_window())?;
-        match found {
-            None => return Err(no_tab()),
-            Some(Err(refused)) => return Err(refused),
-            Some(Ok((tab, Some(target)))) => return Ok((tab, target)),
-            Some(Ok((_, None))) => cx.background_executor().timer(TARGET_WAIT).await,
+        let tab = match found {
+            None => return Err(missing_tab(window, named, cx)),
+            Some(found) => found?,
+        };
+        // Before its page is woken, loaded or shown: a tab in a space it
+        // may not act in is let alone.
+        may_act_in(connection, window, tab, cx)?;
+        let target = window
+            .update(cx, |this, window, cx| {
+                let page = this.agent_page(tab, window, cx);
+                page.and_then(|page| page.read(cx).target_id())
+            })
+            .map_err(|_| no_window())?;
+        match target {
+            Some(target) => return Ok((tab, target)),
+            None => cx.background_executor().timer(TARGET_WAIT).await,
         }
     }
     Err(Error::new(
@@ -935,6 +1163,8 @@ fn trouble(trouble: Trouble) -> Error {
             code::STALE_REF,
             "That element is no longer on the page. Take a new snapshot.",
         ),
+        Trouble::Ended => Live::called_off(),
+        Trouble::TakenOver => taken_over(),
         Trouble::Failed(message) => failed(message),
     }
 }
@@ -972,6 +1202,9 @@ async fn snapshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result<
         Ok((document, snapshot, heading.join("\n")))
     })
     .await?;
+    // Read while it may have been called off, or its space closed to it:
+    // then what was read is not handed over.
+    acting_on(connection, tab, cx)?;
     let nodes = snapshot
         .refs
         .iter()
@@ -1123,6 +1356,10 @@ async fn type_text(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result
         .get("submit")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let table = params
+        .get("table")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let (tab, target, node, name) = match params.get("ref") {
         Some(_) => {
             let (tab, target, node, name) = element(connection, params, cx).await?;
@@ -1141,10 +1378,28 @@ async fn type_text(connection: u64, params: &Value, cx: &mut AsyncApp) -> Result
         }
         None => acting_on(connection, tab, cx)?,
     };
+    let window = cx
+        .update(|cx| window_of(connection, cx))
+        .ok_or_else(no_window)?;
+    let taken = window
+        .update(cx, |this, _, _| this.agent_taken())
+        .map_err(|_| no_window())?;
+    // Between keys: a table is many, and the person may take over, or turn
+    // agents off, part way.
+    let go_on = move || {
+        if live.check().is_err() {
+            return Err(Trouble::Ended);
+        }
+        match taken.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Err(Trouble::TakenOver),
+            false => Ok(()),
+        }
+    };
     let went = off_main(cx, move || {
-        let page = attach_to_act(&target, &live)?;
+        go_on().map_err(trouble)?;
+        let page = attach(&target)?;
         let before = page.document().map_err(failed)?;
-        page.type_text(node, &text, clear, submit)
+        page.type_text(node, &text, clear, submit, table, go_on)
             .map_err(trouble)?;
         Ok(followed(&page, &before))
     })
@@ -1330,6 +1585,7 @@ async fn screenshot(connection: u64, params: &Value, cx: &mut AsyncApp) -> Resul
             .map_err(trouble)
     })
     .await?;
+    acting_on(connection, tab, cx)?;
     Ok(json!({
         "text": format!("A picture of {}.", tab_name(tab)),
         "image": { "data": data, "mime": "image/png" },

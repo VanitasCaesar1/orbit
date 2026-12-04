@@ -129,7 +129,9 @@ impl BrowserWindow {
                 id: tab.id,
                 pinned: tab.pinned,
                 // A floating video is being watched, wherever its page is.
+                // So is a tab an agent works in out of sight.
                 in_use: self.shows_tab(tab.id)
+                    || self.agent_works_in(tab.id)
                     || self.dragging_tab == Some(tab.id)
                     || self.keeps_floating(tab.id, cx),
                 loaded: tab.webview.is_some(),
@@ -266,7 +268,8 @@ impl BrowserWindow {
     /// Unloads a background tab, leaving it as it looked. Showing it again
     /// loads it where it was.
     fn sleep_tab(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.shows_tab(id) {
+        // Asked before the agent began on it, the answer is out of date.
+        if self.shows_tab(id) || self.agent_works_in(id) {
             return;
         }
         // Its page goes, and any video floating from it with it.

@@ -50,15 +50,24 @@ tried there (see [Tried on a Mac](#tried-on-a-mac)):
     `click`, `type`, `press`, `scroll`, `select`, `hover`, `wait` and
     `screenshot`. `release` answers and does nothing yet.
 
-  - **the person's spaces:** `switch_space` moves the agent's window into a
-    space the person has opened to agents, or back to Agents. There the
-    window takes the space's look, the strip says "in" and its name, and tabs
-    load in the space's profile, signed in as the person is. None of the
-    space's own tabs or pins come along. A space at Ask puts a card over the
+  - **the person's spaces:** `switch_space` takes the agent into a space
+    the person has opened to agents, or back to Agents. The tabs it opens
+    from then on go in that space and load in its profile, signed in as the
+    person is. The strip says "in" and the name of the space of the tab
+    showing, which is what that page is signed in as, and can differ from
+    where new tabs go. `open` with `new_tab: false` stays in the current tab
+    only if that is in the space new tabs go in; otherwise it opens a new
+    one there, so a page is never opened signed in as the space it left.
+    None of the space's own
+    tabs or pins come along. Its tabs so far stay in the row, in the spaces
+    they were opened in, and keep answering by id; the window keeps showing
+    what it shows until the agent opens or acts on a tab in the new space,
+    and then takes on that space's look. A space at Ask puts a card over the
     agent's page (Always allow, Don't allow, Allow once) and the call waits
     for the answer; Always allow sets the space to Allowed. The card brings
-    the agent's window in front of the others without taking the keyboard
-    or bringing Orbit forward, Allow once is the button in color, and the
+    Orbit to the front with the agent's window on top (the person may be
+    away in another app, and the agent waits on them; the card takes no
+    keys, so a stray key press answers nothing), Allow once is the button in color, and the
     two that let the agent in ignore clicks for half a second after the card
     comes up, as the permission strip and the extension install prompt do
     (`meeting::allow_is_ready`), so a click meant for something else can't
@@ -67,7 +76,15 @@ tried there (see [Tried on a Mac](#tried-on-a-mac)):
 
   `take_over` is left out of the tool list until it is built: an agent that
   calls it anyway is told there is no such tool. `release` only answers, for
-  now: the window shows Finished when the agent disconnects.
+  now: the window shows Finished when the agent disconnects. It does mark the
+  task done, though: if the person closes the window after `release`, with
+  no call of the agent's on the way, the agent is not stopped. Its next
+  `open` opens a new window in the Agents space, as at first, with nothing
+  carried over: no space it was let into, no notice. Any other call starts a
+  new task, and closing the window while a call is on the way stops the
+  agent for the rest of its session, as before, whatever came last: a
+  `release` sent while a click is still running does not make a close
+  during that click a finished task.
 
   - **what the person sees of it:** a window in a space with no color of
     its own. A strip on the window's glass has, after the window's own
@@ -87,13 +104,52 @@ tried there (see [Tried on a Mac](#tried-on-a-mac)):
     window takes in turn from six, which flies to what is about to be clicked or typed in,
     dips as it clicks and leaves a faint ring, and breathes while it rests.
 
+    **Tabs.** Once the agent has two tabs, a row of them slides in under
+    the strip (`app/src/browser/agent_tabs.rs`): each with its icon and
+    title, in the order the agent opened them, the one showing raised on
+    glass, and a dot in the agent's arrow color on the icon of the tab it
+    is at. Tabs open out as they come and close up as they go. The row is
+    one for the whole window: tabs from every space the agent has been in,
+    those in one of the person's spaces with that space's icon at their
+    end, faint. Showing one of those, by anyone, takes the window into its
+    space, with no question: the agent was let in already. The window
+    follows the agent: the tab it opens or acts on is the one that shows.
+    The person may look at another, with a click in the row, Cmd-1 to 9,
+    Ctrl-Tab or Cmd-{ and Cmd-}; the window then stays there while the
+    agent goes on in its own tab out of sight, and a Follow pill at the
+    end of the row takes it back. Clicking the agent's own tab, the agent
+    coming to the tab being looked at, or Hand back also follow again. A
+    tab worked in out of sight is drawn under the one showing, so its page
+    keeps the window's size and paints: snapshots, clicks and screenshots
+    of it are as they would be if it showed. So is every tab one of its
+    calls worked in out of sight, or that the window left to follow it to
+    another, until it has no call on the way, since calls run side by side;
+    and such a tab is in use, so Orbit does not put it to sleep. The agent's cursor shows only over the tab showing. The
+    person can close any tab, with the × on hover or Cmd-W, but not open
+    one, nor bring one back (Cmd-Shift-T and Undo do nothing here); a call
+    naming a tab they closed is told "The person closed t3", and one naming
+    a tab whose page closed itself, as a sign-in window does when it is
+    done, is told that instead. When the tab
+    showing closes, the window shows the agent's tab and follows it again.
+    A tab a page opens itself, as a link to a new window does, joins the
+    row, and opens behind while the person holds another.
+    Calls that name no tab act on the agent's current tab, the one it
+    opened or acted on last, never on the one the person is looking at:
+    with its current tab closed, such a call is told so and does nothing,
+    until the agent names a tab or opens one. `tabs` marks both
+    (`current`, and "the person is looking at it"). Dev hooks: `ORBIT_DEV_AGENT_LOOK=<seconds>:<n>` looks
+    at the nth tab, `ORBIT_DEV_AGENT_FOLLOW=<seconds>` then presses Follow,
+    `ORBIT_DEV_AGENT_CLOSE=<seconds>:<n>` closes the nth with its ×, and
+    `ORBIT_DEV_AGENT_CLOSE_WINDOW=<seconds>` closes the window.
+
     While the agent has the window, its page takes nothing from the
     person: a click or a key on it only says "Take over to use this window".
     The browser's own shortcuts still work.
 
     The button in the strip is Take over. It, or Esc in the window, gives
     the window to the person: every call then answers `paused`, also one
-    whose cursor was still on its way, and says to wait and to take a new
+    whose cursor was still on its way, and a table being typed stops
+    between two keys, and says to wait and to take a new
     snapshot afterwards, until the person presses Hand back, which is what
     the button becomes. There is no Stop: closing the window is that, and
     answers `stopped` from then on. When the agent disconnects its dot goes
@@ -114,15 +170,23 @@ tried there (see [Tried on a Mac](#tried-on-a-mac)):
     - **On every call.** Each tool call checks, as it starts, as it finds its
       page, and again after any wait (the cursor's glide, the Ask card, a
       page loading) right before it does anything to a page, that the agent
-      is still connected, its window is open and not taken over, and the
-      space its window is in still lets it in at the level that space has
-      now. An agent let in by Allow once may stay while the space is at
-      Ask; one that came in because the space was Allowed may not.
+      is still connected, its window is open and not taken over, the space
+      its new tabs go in still lets it in, and so does the space of the tab
+      it acts on, at the level each has now. An agent let in by Allow once
+      may stay while the space is at Ask, until it goes into another space:
+      Allow once is for that visit, so its tabs there then answer that the
+      space asks first again, until it asks with `switch_space`, and what
+      its calls still had on the way is not done. One that
+      came in because the space was Allowed may not stay at Ask. A tab in a
+      space it never went into on the person's say, or in one deleted
+      since, is let alone only while that space is Allowed.
     - **A level lowered takes effect at once.** Setting a space to No access
-      or Ask in Settings sends every agent's window in it back to the Agents
-      space, closes its tabs in that space, takes the space off the window's
-      list, and takes back an Ask card about a space now closed. The agent's
-      next call is answered with why, and does nothing else.
+      or Ask in Settings closes every agent's tabs in that space, whether or
+      not its new tabs went there, sends its new tabs back to the Agents
+      space if they did, takes the space off the window's list, and takes
+      back an Ask card about a space now closed. What its calls had on the
+      way is not done, and its next call is answered with why, and does
+      nothing else.
     - **Fail closed.** An agent that is no longer on the list, because it
       disconnected or the person turned agents off, is stopped, not let
       through. Each call holds a token of its agent's that ends when the
@@ -290,21 +354,23 @@ after the page changes.
 | `snapshot` | `tab`, `interactive` (default true), `selector` | the page as a list, `- button "Sign in" [ref=e34]` |
 | `read` | `tab` | the page's visible text (reader mode's article is planned) |
 | `click` | `ref`, `double`, `button` | what was clicked, or what covered it |
-| `type` | `ref`, `text`, `clear`, `submit` | |
+| `type` | `ref`, `text`, `clear`, `submit`, `table` | Text goes in as it is, tabs and line breaks too. With `table`, tab presses Tab and line break presses Enter, for a spreadsheet, and each cell's first character goes in as a key press (a Sheets cell drops text inserted without one). Never by guessing from the text: in a message box Tab reaches Send and Enter sends |
 | `press` | `key`, `modifiers` | |
 | `scroll` | `ref`, or `direction` and `amount` | |
 | `select` | `ref`, `values` | |
 | `hover` | `ref` | |
 | `wait` | `for` (load, text, url), `value`, `timeout_ms` | whether it happened |
 | `screenshot` | `tab`, `ref`, `full_page` | a PNG, as MCP image content |
-| `spaces` | | the spaces this agent may see, each with its level (Ask or Allowed), and which one its window is in |
-| `switch_space` | `space`, `reason` | moves its window into that space. For an Ask space it waits for your answer |
+| `spaces` | | the spaces this agent may see, each with its level (Ask or Allowed), which one its new tabs go in, and the space of its current tab when that differs |
+| `switch_space` | `space`, `reason` | its new tabs go in that space from then on; its tabs so far stay where they are, and the window keeps showing what it shows. For an Ask space it waits for your answer |
 | `take_over` | `space` or `front`, `reason` | planned, not listed yet: waits for your answer; then that window's tabs |
 | `release` | `summary` | answers "Done." for now; planned: lets go of taken-over windows and marks the agent window finished |
 
-`tab` may be left out to mean the tab showing in the agent window. Tab ids are
-strings such as `w2-t14`, because tab ids are only unique within a window
-(`next_tab_id`, `app/src/browser.rs:1385`).
+`tab` may be left out to mean the agent's current tab, the one it opened or
+acted on last, which need not be the one showing. Tab ids are strings such
+as `t14`: an agent has one window, so a tab's number in it is enough
+(`next_tab_id`, `app/src/browser.rs`). `w2-t14`, as the plan first had it,
+is still taken.
 
 Running JavaScript in a page (`eval`) is left out on purpose. It may come later
 as a separate grant.
@@ -377,10 +443,11 @@ The agent window is an ordinary `BrowserWindow` with a new field,
   - In one of your spaces, the agent window shows that space's pinned tabs and
     uses its profile, with tabs of its own beside them.
   - Your windows' Today tabs are never shown to it.
-- **Levels are checked in Orbit,** on every call: the space the agent's
-  window is in, against the level now (see "The gates" above). Lowering a
-  space to No access or Ask while an agent is in it moves the agent window
-  back to the Agents space and closes its tabs there.
+- **Levels are checked in Orbit,** on every call: the space the agent's new
+  tabs go in and the space of the tab it acts on, against the level now (see
+  "The gates" above). Lowering a space to No access or Ask closes the agent's
+  tabs there, and sends its new tabs back to the Agents space if they went
+  there.
 - **Pages render off-screen.** `build_webview` (`browser.rs:1547`) sets
   `windowed: false` for agent windows. gpui then draws the page, so the
   cursor, ring and strip can sit on top of it (`crates/gpui-cef/src/lib.rs:7`).

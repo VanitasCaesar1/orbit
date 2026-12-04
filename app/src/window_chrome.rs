@@ -421,45 +421,6 @@ pub fn show_behind(window: &Window, front: Option<isize>, cx: &gpui::App) {
 #[cfg(not(target_os = "macos"))]
 pub fn show_behind(_window: &Window, _front: Option<isize>, _cx: &gpui::App) {}
 
-/// Brings a window in front of the others without it taking the keyboard
-/// and without bringing the app forward: for a question in a window that
-/// something other than the person opened, which a stray key press should
-/// not answer. A turn of the run loop later, as [`show_behind`] is.
-#[cfg(target_os = "macos")]
-pub fn show_in_front_quietly(window: &Window, cx: &gpui::App) {
-    use objc2::rc::Retained;
-
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    /// `NSWindowAbove`.
-    const ABOVE: isize = 1;
-    // SAFETY: as in `lay_over`.
-    let ns_window = unsafe {
-        let view = handle.ns_view.as_ptr() as *const AnyObject;
-        let ns_window: *mut AnyObject = msg_send![&*view, window];
-        let Some(ns_window) = Retained::retain(ns_window) else {
-            return;
-        };
-        ns_window
-    };
-    cx.foreground_executor()
-        .spawn(async move {
-            // SAFETY: as above. Ordering a window changes neither the key
-            // window nor the active app.
-            unsafe {
-                let _: () = msg_send![&*ns_window, orderWindow: ABOVE, relativeTo: 0isize];
-            }
-        })
-        .detach();
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn show_in_front_quietly(_window: &Window, _cx: &gpui::App) {}
-
 /// Puts a panel window above everything, where a pop-up starts out, or
 /// brings it down among ordinary windows. A file picker opens among those:
 /// a panel left above them covers it.

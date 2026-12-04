@@ -39,6 +39,7 @@ use crate::{
 };
 
 mod agent;
+pub(crate) mod agent_tabs;
 mod audio;
 mod downloads_ui;
 mod engines;
@@ -1474,6 +1475,11 @@ impl BrowserWindow {
 
     /// Brings back a closed tab, counted from the one closed last.
     fn reopen_closed(&mut self, back: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // An agent's tabs are its own: the person closes them, but brings
+        // none back, into whichever space the window is showing.
+        if self.is_agent() {
+            return;
+        }
         let Some(at) = self.closed.len().checked_sub(back + 1) else {
             return;
         };
@@ -1792,6 +1798,9 @@ impl BrowserWindow {
         if let Some(webview) = &tab.webview {
             webview.read(cx).set_hidden(true);
         }
+        if self.is_agent() {
+            self.agent_tab_gone(&tab, cx);
+        }
         self.closed.push((tab.url(cx), tab.title(cx)));
         self.leave_tab(id, window, cx);
         let pinned = tab.pinned;
@@ -1812,7 +1821,9 @@ impl BrowserWindow {
     /// for it: until the user types into one, where it is theirs to undo
     /// what they wrote.
     fn remember_closed(&mut self, closed: Vec<ClosedTab>, cx: &mut Context<Self>) {
-        if closed.is_empty() {
+        // An agent's window brings nothing back, so it keeps Cmd-Z from no
+        // page.
+        if closed.is_empty() || self.is_agent() {
             return;
         }
         self.undo_closed.push(closed);
@@ -1858,6 +1869,10 @@ impl BrowserWindow {
     /// Puts back what the last close took out, where it was. One tab comes
     /// back showing; the tabs of a Clear come back behind the one showing.
     fn undo_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // As `reopen_closed`: not in an agent's window.
+        if self.is_agent() {
+            return;
+        }
         let Some(batch) = self.undo_closed.pop() else {
             return;
         };
@@ -1921,7 +1936,12 @@ impl BrowserWindow {
         if self.active == Some(id) {
             self.active = None;
             self.close_find(window, cx);
-            self.activate_most_recent(window, cx);
+            // An agent's window shows the agent's tab next, which it follows
+            // again, in whatever space that is.
+            match self.agent_shows_next().filter(|_| self.is_agent()) {
+                Some(next) => self.activate(next, window, cx),
+                None => self.activate_most_recent(window, cx),
+            }
         }
         cx.notify();
     }
@@ -1941,6 +1961,11 @@ impl BrowserWindow {
     }
 
     fn activate_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // An agent's window: the person looks at a tab in its row.
+        if self.is_agent() {
+            self.agent_key_tab(index, false, window, cx);
+            return;
+        }
         if let Some(id) = self.sidebar_order().get(index).copied() {
             self.activate(id, window, cx);
         }
@@ -1948,6 +1973,10 @@ impl BrowserWindow {
 
     /// Cmd-Opt-Down and Cmd-Opt-Up: the next or previous tab in sidebar order.
     fn cycle_tabs(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_agent() {
+            self.agent_cycle(step, window, cx);
+            return;
+        }
         let order = self.sidebar_order();
         if order.is_empty() {
             return;
@@ -4844,7 +4873,8 @@ impl BrowserWindow {
         spots.extend(sidebar_hole);
         spots.extend(notice_holes.iter().map(|hole| (*hole, px(notice::RADIUS))));
         let page = match (self.render_crash_card(cx), self.active_webview()) {
-            (Some(card), _) => card,
+            // The agent may be working out of sight behind a crashed tab.
+            (Some(card), _) => self.render_agent_behind(card, page_radius),
             (None, Some(webview)) => {
                 webview.read(cx).set_overlay(overlay);
                 webview.read(cx).set_overlay_spots(spots.clone());
@@ -4857,6 +4887,8 @@ impl BrowserWindow {
                 let page = self
                     .render_page(webview, page_radius, cx)
                     .into_any_element();
+                // The agent's tab, while it works out of sight, under it.
+                let page = self.render_agent_behind(page, page_radius);
                 self.render_split(page, page_radius, overlay, spots, window, cx)
             }
             // A first run, before its page is there: the page's own ground.
@@ -4967,7 +4999,10 @@ impl BrowserWindow {
             )
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if let Some(id) = this.active {
-                    this.close_tab(id, window, cx);
+                    match this.is_agent() {
+                        true => this.agent_person_closes(id, window, cx),
+                        false => this.close_tab(id, window, cx),
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
@@ -5003,6 +5038,11 @@ impl BrowserWindow {
                 cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tabs(-1, window, cx)),
             )
             .on_action(cx.listener(|this, _: &RecentTab, window, cx| {
+                // In an agent's window, Ctrl-Tab goes along its row.
+                if this.is_agent() {
+                    this.agent_cycle(1, window, cx);
+                    return;
+                }
                 // The tab used before this one, in this space.
                 let previous = this
                     .recent
@@ -5022,6 +5062,10 @@ impl BrowserWindow {
             .on_action(cx.listener(|this, _: &ActivateTab7, w, cx| this.activate_index(6, w, cx)))
             .on_action(cx.listener(|this, _: &ActivateTab8, w, cx| this.activate_index(7, w, cx)))
             .on_action(cx.listener(|this, _: &ActivateLastTab, w, cx| {
+                if this.is_agent() {
+                    this.agent_key_tab(0, true, w, cx);
+                    return;
+                }
                 let last = this.tabs().len().saturating_sub(1);
                 this.activate_index(last, w, cx)
             }))
@@ -5161,6 +5205,7 @@ impl BrowserWindow {
                     // An agent's window: its strip, whether or not a page
                     // is under it.
                     .children(self.render_agent_strip(cx))
+                    .children(self.render_agent_tabs(cx))
                     .children(find_strip)
                     .child(
                         div()

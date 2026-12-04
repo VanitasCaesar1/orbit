@@ -461,6 +461,7 @@ impl BrowserWindow {
         if let Some(name) = start.agent {
             self.become_agents(name);
             self.dev_stop_agent(cx);
+            self.dev_agent_tabs(window, cx);
         }
         // A profile's first window is its first run, and opens nothing yet.
         let fresh = matches!(start.opening, Opening::Home | Opening::Saved(_));
@@ -639,6 +640,10 @@ impl BrowserWindow {
         let at = under_opener(&slots, opener, &self.links.opened_by);
         self.spaces[space].tabs.insert(at, tab);
         self.links.opened_by.insert(id, opener);
+        // A page's own new tab, in an agent's window: the row shows from two.
+        if self.is_agent() {
+            self.agent_row_check();
+        }
         id
     }
 
@@ -800,7 +805,10 @@ impl BrowserWindow {
                 };
                 let id = self.add_tab_under(tab_id, url.to_string(), profile);
                 Self::watch_webview(id, &webview, window, cx);
-                let background = disposition == Disposition::BackgroundTab;
+                // In an agent's window the person holding a tab keeps it: a
+                // page's new tab opens behind, as the agent's own do.
+                let background = disposition == Disposition::BackgroundTab
+                    || (self.agent_held() && !self.agent_is_paused());
                 if background {
                     webview.read(cx).set_hidden(true);
                 }

@@ -33,6 +33,10 @@ pub enum Trouble {
     Covered(String),
     /// The element is no longer in the page.
     Gone,
+    /// The call was called off part way: see [`super::Live`].
+    Ended,
+    /// The person took over part way.
+    TakenOver,
     /// Anything else.
     Failed(String),
 }
@@ -247,6 +251,45 @@ impl Page {
                 if (inside(this, hit) || inside(hit, this)) return '';
                 const element = hit.nodeType === 1 ? hit : hit.parentElement;
                 if (!element) return '';
+                // An element that takes no clicks (`pointer-events: none`),
+                // such as a result card's link laid over its own content,
+                // is never what a click lands on: what is under it is. If
+                // that is part of the same thing, the smallest box holding
+                // both being about the element's own, the click works it.
+                // A real cover, such as a banner or a sticky header, only
+                // shares a much bigger box with it. Only an element that
+                // says so itself: the value is inherited, and a page with a
+                // modal open often sets it on the whole body behind it.
+                // Not a control of its own in the way, either, which would
+                // take the click for itself.
+                const self = this.nodeType === 1 ? this : this.parentElement;
+                const parent = self && self.parentElement;
+                const none = el => getComputedStyle(el).pointerEvents === 'none';
+                if (self && none(self) && !(parent && none(parent))) {
+                    let shared = parent;
+                    while (shared && !shared.contains(element)) shared = shared.parentElement;
+                    const control = element.closest(
+                        'a[href], button, input, select, textarea, summary, label, \
+                         [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], \
+                         [onclick], [tabindex]:not([tabindex=\"-1\"])');
+                    const own_control = control && shared && shared.contains(control)
+                        && control !== shared && !control.contains(self);
+                    if (shared && !own_control) {
+                        const own = self.getBoundingClientRect();
+                        const both = shared.getBoundingClientRect();
+                        const hit_box = element.getBoundingClientRect();
+                        const slack = 16;
+                        const real = own.width > 0 && own.height > 0
+                            && both.width > 0 && both.height > 0;
+                        const within = hit_box.left >= own.left - slack
+                            && hit_box.top >= own.top - slack
+                            && hit_box.right <= own.right + slack
+                            && hit_box.bottom <= own.bottom + slack;
+                        if (real && within
+                            && both.width <= own.width + slack
+                            && both.height <= own.height + slack) return '';
+                    }
+                }
                 // In the element's label a click works the element, unless
                 // it lands on a link or another control of its own there.
                 const labels = this.labels ? [...this.labels] : [];
@@ -445,7 +488,10 @@ impl Page {
         text: &str,
         clear: bool,
         submit: bool,
+        table: bool,
+        go_on: impl Fn() -> Result<(), Trouble>,
     ) -> Result<(), Trouble> {
+        go_on()?;
         if let Some(node) = node {
             self.middle_of(node)?;
             self.call("DOM.focus", json!({ "backendNodeId": node }))
@@ -464,12 +510,64 @@ impl Page {
                     }",
                     &[],
                 )?;
+                // Clearing is the one thing here that takes something away.
+                go_on()?;
                 self.press("Backspace", &[])?;
             }
         }
-        self.call("Input.insertText", json!({ "text": text }))?;
+        for piece in pieces(text, table) {
+            // A table is many keys: stop between them if the call is called
+            // off, as when the person turns agents off part way.
+            go_on()?;
+            match piece {
+                // A cell of a table starts with a real key; other text goes
+                // in at once, with no key a page could take as a shortcut.
+                Piece::Text(text) if table => self.write(text)?,
+                Piece::Text(text) => self.insert(text)?,
+                Piece::Key(key) => self.press(key, &[])?,
+            }
+        }
         if submit {
+            go_on()?;
             self.press("Enter", &[])?;
+        }
+        Ok(())
+    }
+
+    /// Puts text in where the keyboard is, all at once.
+    fn insert(&self, text: &str) -> Result<(), Trouble> {
+        if !text.is_empty() {
+            self.call("Input.insertText", json!({ "text": text }))?;
+        }
+        Ok(())
+    }
+
+    /// Writes a table's cell where the keyboard is. The first character goes in as a
+    /// key press of its own: a spreadsheet cell that is selected but not
+    /// being edited starts editing on a real key, and would drop text
+    /// inserted without one. The rest goes in at once.
+    fn write(&self, text: &str) -> Result<(), Trouble> {
+        let mut chars = text.chars();
+        let Some(first) = chars.next() else {
+            return Ok(());
+        };
+        let first = first.to_string();
+        let mut event = json!({
+            "type": "keyDown",
+            "key": first,
+            "text": first,
+            "unmodifiedText": first,
+        });
+        self.call("Input.dispatchKeyEvent", event.clone())?;
+        event["type"] = json!("keyUp");
+        if let Some(event) = event.as_object_mut() {
+            event.remove("text");
+            event.remove("unmodifiedText");
+        }
+        self.call("Input.dispatchKeyEvent", event)?;
+        let rest = chars.as_str();
+        if !rest.is_empty() {
+            self.call("Input.insertText", json!({ "text": rest }))?;
         }
         Ok(())
     }
@@ -986,6 +1084,98 @@ mod tests {
         assert_eq!(
             gone_or_failed("something else".into()),
             Trouble::Failed("something else".into())
+        );
+    }
+}
+
+/// A part of what `type` was given: text to write, or a key to press.
+#[derive(Debug, PartialEq)]
+enum Piece<'a> {
+    Text(&'a str),
+    Key(&'static str),
+}
+
+/// How text is typed. As a table, which the agent asks for, each tab
+/// presses Tab and each line break presses Enter, so a spreadsheet fills its
+/// cells across and down from the one selected. Otherwise it is written as
+/// it is, tabs and line breaks and all, so that a message box that sends on
+/// Enter is not sent half written, nor its Send button reached with Tab.
+fn pieces(text: &str, table: bool) -> Vec<Piece<'_>> {
+    if !table {
+        return vec![Piece::Text(text)];
+    }
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, char)) = chars.next() {
+        let key = match char {
+            '\t' => "Tab",
+            '\n' => "Enter",
+            // A line break written as \r\n is one Enter, and so is a lone \r.
+            '\r' => {
+                if chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                    if start < at {
+                        pieces.push(Piece::Text(&text[start..at]));
+                    }
+                    start = at + 1;
+                    continue;
+                }
+                "Enter"
+            }
+            _ => continue,
+        };
+        if start < at {
+            pieces.push(Piece::Text(&text[start..at]));
+        }
+        pieces.push(Piece::Key(key));
+        start = at + char.len_utf8();
+    }
+    if start < text.len() {
+        pieces.push(Piece::Text(&text[start..]));
+    }
+    pieces
+}
+
+#[cfg(test)]
+mod typing_tests {
+    use super::{pieces, Piece};
+
+    #[test]
+    fn text_is_written_as_it_is_unless_typed_as_a_table() {
+        assert_eq!(
+            pieces("Hello\nthere", false),
+            vec![Piece::Text("Hello\nthere")]
+        );
+        // Tabs too: in a message box, Tab would go to its Send button.
+        assert_eq!(
+            pieces("Name\tAge\nBob", false),
+            vec![Piece::Text("Name\tAge\nBob")]
+        );
+    }
+
+    #[test]
+    fn a_lone_carriage_return_is_a_line_break_too() {
+        assert_eq!(
+            pieces("a\rb", true),
+            vec![Piece::Text("a"), Piece::Key("Enter"), Piece::Text("b")]
+        );
+    }
+
+    #[test]
+    fn text_with_tabs_is_typed_as_a_table() {
+        assert_eq!(
+            pieces("Rank\tModel\r\n1\t\tSony\n", true),
+            vec![
+                Piece::Text("Rank"),
+                Piece::Key("Tab"),
+                Piece::Text("Model"),
+                Piece::Key("Enter"),
+                Piece::Text("1"),
+                Piece::Key("Tab"),
+                Piece::Key("Tab"),
+                Piece::Text("Sony"),
+                Piece::Key("Enter"),
+            ]
         );
     }
 }

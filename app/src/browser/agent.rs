@@ -9,7 +9,13 @@
 //! This is what the agent's tools do to the window. Reading a page and
 //! acting in it is `crate::agent::page`, over DevTools.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use gpui::{
     div, prelude::*, px, rgba, size, svg, Animation, AnimationExt, AnyElement, Context, Entity,
@@ -110,7 +116,10 @@ pub(super) struct AgentMark {
     asking: Option<Asking>,
     /// The color of its arrow: each agent's window has its own, so two at
     /// work are told apart at a glance.
-    color: u32,
+    pub(super) color: u32,
+    /// Set while the person has taken over, for what an agent's call does
+    /// off the main thread: a long run of keys stops between two of them.
+    taken: Arc<AtomicBool>,
     cursor: Option<Cursor>,
     /// Everything it has asked for, oldest first.
     calls: Vec<Call>,
@@ -122,6 +131,8 @@ pub(super) struct AgentMark {
     calls_scroll: ScrollHandle,
     /// Saving where the window is, once it stops moving.
     saving_place: Option<Task<()>>,
+    /// Its tabs, and which of them shows.
+    pub(super) tabs: super::agent_tabs::AgentTabs,
 }
 
 /// The agent wants into one of the person's spaces that asks first.
@@ -160,6 +171,8 @@ enum AgentState {
 /// The agent's cursor over its page, in the page's own points.
 #[derive(Clone, Copy)]
 struct Cursor {
+    /// The tab it is over: it shows only while that tab does.
+    tab: u64,
     from: (f32, f32),
     to: (f32, f32),
     /// Counts its moves, so each is an animation of its own.
@@ -171,10 +184,17 @@ struct Cursor {
 /// A tab as an agent is told of it.
 pub struct AgentTab {
     pub id: u64,
+    /// Which of the person's spaces it is in, signed in as they are there:
+    /// `None` in the Agents space.
+    pub space: Option<String>,
     pub title: String,
     pub url: String,
     pub loading: bool,
+    /// Whether the window shows it: what the person is looking at.
     pub showing: bool,
+    /// Whether it is the agent's current tab, which calls that name no tab
+    /// act on.
+    pub current: bool,
 }
 
 /// Where an agent asked a tab to go.
@@ -221,6 +241,7 @@ impl BrowserWindow {
             state: AgentState::Working,
             asking: None,
             color: next_arrow_color(),
+            taken: Arc::default(),
             cursor: None,
             calls: Vec::new(),
             next_call: 0,
@@ -228,6 +249,7 @@ impl BrowserWindow {
             console_slides: 0,
             calls_scroll: ScrollHandle::new(),
             saving_place: None,
+            tabs: Default::default(),
         });
         self.spaces = vec![Space {
             id: crate::prefs::new_space_id(),
@@ -252,8 +274,10 @@ impl BrowserWindow {
         self.current = 0;
     }
 
-    /// Opens `url` for the agent, in a new tab or in the one showing, and
-    /// says which tab that is.
+    /// Opens `url` for the agent, in a new tab or in its current one, and
+    /// says which tab that is. A new tab goes in the space the agent last
+    /// went into, at the end of the row, and shows unless the person is
+    /// looking at another.
     pub(crate) fn agent_open(
         &mut self,
         url: &str,
@@ -261,22 +285,35 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
-        if let (false, Some(id)) = (new_tab, self.active) {
+        let home = self.agent_home();
+        if let (false, Some(id)) = (new_tab, self.agent_tab_to_reuse()) {
             self.agent_go(id, Go::To(url), window, cx);
             return id;
         }
-        let id = self.add_tab(url.to_string(), String::new(), "world", false);
-        self.activate(id, window, cx);
-        self.agent_cursor_goes();
+        let id = self.add_tab_in(home, url.to_string(), String::new(), "world", false);
+        self.agent_tab_to_end(id);
+        self.agent_row_check();
+        self.agent_acts_on(id, window, cx);
         id
     }
 
-    /// The window's tabs, in sidebar order.
+    /// The tab `open` with `new_tab: false` goes in: the agent's current
+    /// one, only if that is in the space it went into last. After
+    /// `switch_space`, a page it opens is signed in as that space says,
+    /// never as the space it left.
+    pub(crate) fn agent_tab_to_reuse(&self) -> Option<u64> {
+        let home = self.agent_home();
+        self.agent_tab(None)
+            .filter(|id| self.find_tab(*id).is_some_and(|(space, _)| space == home))
+    }
+
+    /// The window's tabs, in the row's order, from every space.
     pub(crate) fn agent_tabs(&self, cx: &Context<Self>) -> Vec<AgentTab> {
-        self.tabs()
-            .iter()
-            .map(|tab| AgentTab {
+        self.agent_row()
+            .into_iter()
+            .map(|(space, tab)| AgentTab {
                 id: tab.id,
+                space: (space > 0).then(|| self.spaces[space].name.clone()),
                 title: tab.title(cx),
                 url: tab.url(cx),
                 loading: tab
@@ -284,36 +321,48 @@ impl BrowserWindow {
                     .as_ref()
                     .is_some_and(|page| page.read(cx).is_loading()),
                 showing: self.active == Some(tab.id),
+                current: self.agent_current() == Some(tab.id),
             })
             .collect()
     }
 
-    /// The tab an agent means: the one it named, or the one showing.
+    /// The tab an agent means: the one it named, or its current one, the
+    /// tab it opened or acted on last. Never just the one the person is
+    /// looking at, which may be signed in as them somewhere the agent was
+    /// not working: with no current tab, a call that names none has none.
     pub(crate) fn agent_tab(&self, tab: Option<u64>) -> Option<u64> {
-        let id = tab.or(self.active)?;
-        self.index_of(id).map(|_| id)
+        let id = tab.or_else(|| self.agent_current())?;
+        self.agent_has(id).then_some(id)
+    }
+
+    /// The space one of the agent's tabs is in: `None` for the Agents
+    /// space, else the person's space's id and name. `Err` if the tab is
+    /// not in the window.
+    pub(crate) fn agent_tab_space(&self, tab: u64) -> Result<Option<(u64, String)>, ()> {
+        let (space, _) = self.find_tab(tab).ok_or(())?;
+        Ok((space > 0).then(|| (self.spaces[space].id, self.spaces[space].name.clone())))
     }
 
     /// Where one of the agent's tabs is: what its tools check is on the web.
     pub(crate) fn agent_tab_address(&self, tab: u64, cx: &Context<Self>) -> Option<String> {
-        let index = self.index_of(tab)?;
-        Some(self.tabs()[index].url(cx))
+        let (space, index) = self.find_tab(tab)?;
+        Some(self.spaces[space].tabs[index].url(cx))
     }
 
-    /// A tab's page, loading it first if it has gone to sleep. The tab then
-    /// shows, since a page that is not showing is not drawn.
+    /// A tab's page, loading it first if it has gone to sleep. The tab is
+    /// the agent's current one from now on, and shows, unless the person is
+    /// looking at another: then it is drawn under that one, out of sight,
+    /// since a page that is not drawn does not paint.
     pub(crate) fn agent_page(
         &mut self,
         tab: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<Webview>> {
-        self.index_of(tab)?;
-        if self.active != Some(tab) || self.page_of(tab).is_none() {
-            self.activate(tab, window, cx);
-            self.agent_cursor_goes();
+        if !self.agent_has(tab) {
+            return None;
         }
-        self.page_of(tab)
+        self.agent_acts_on(tab, window, cx)
     }
 
     pub(crate) fn agent_go(
@@ -343,30 +392,34 @@ impl BrowserWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.index_of(tab).is_none() {
+        if !self.agent_has(tab) {
             return false;
         }
-        self.remove_tab(tab, window, cx);
+        self.agent_closing(super::agent_tabs::Closer::Agent, |this| {
+            this.remove_tab(tab, window, cx)
+        });
         self.agent_cursor_goes();
         true
     }
 
     // The person's spaces
 
-    /// Which of the person's spaces the agent's window is in: `None` in the
-    /// Agents space.
+    /// Which of the person's spaces the agent's new tabs go in, the one it
+    /// last went into with `switch_space`: `None` for the Agents space.
     pub(crate) fn agent_space(&self) -> Option<(u64, String)> {
-        match self.current {
+        match self.agent_home() {
             0 => None,
-            _ => Some((self.space().id, self.space().name.clone())),
+            home => Some((self.spaces[home].id, self.spaces[home].name.clone())),
         }
     }
 
-    /// Moves the agent's window into one of the person's spaces, or back to
-    /// the Agents space. In a space of the person's the window takes that
-    /// space's look and its tabs load in that space's profile, signed in as
-    /// the person is there. None of the space's own tabs or pins come along:
-    /// the window has only what the agent opens.
+    /// Moves the agent into one of the person's spaces, or back to the
+    /// Agents space: the tabs it opens from now on go there, and load in that
+    /// space's profile, signed in as the person is there. None of the space's
+    /// own tabs or pins come along: the window has only what the agent
+    /// opens. Its tabs so far stay in the row, in the spaces they were opened
+    /// in, and the window keeps showing the one it shows: it takes on the
+    /// new space's look when the agent opens a tab there.
     pub(crate) fn agent_enters(
         &mut self,
         space: Option<&crate::prefs::SavedSpace>,
@@ -394,22 +447,28 @@ impl BrowserWindow {
                 }
             },
         };
-        self.agent_cursor_goes();
-        if index != self.current {
+        let home = (index > 0).then(|| self.spaces[index].id);
+        if let Some(agent) = &mut self.links.agent {
+            agent.tabs.home = home;
+        }
+        // A window with nothing in it yet has nothing to keep showing.
+        if self.agent_row().is_empty() && index != self.current {
+            self.agent_cursor_goes();
             self.enter_space(index, None, window, cx);
         }
+        self.agent_row_check();
         cx.notify();
     }
 
     /// One of the person's spaces is closed to this agent now: its tabs in
-    /// it close, the space leaves the window's list, and the window goes
-    /// back to the Agents space if it was in it. Says whether it was.
+    /// it close, the space leaves the window's list, and the agent's new
+    /// tabs go in the Agents space if they went there. Says what it did.
     pub(crate) fn agent_leaves_space(
         &mut self,
         space: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Left {
         // Never the Agents space, which is the first.
         let Some(index) = self
             .spaces
@@ -418,10 +477,15 @@ impl BrowserWindow {
             .position(|kept| kept.id == space)
             .map(|index| index + 1)
         else {
-            return false;
+            return Left::default();
         };
-        let was_in = self.current == index;
+        let was_in = self.agent_home() == index;
         if was_in {
+            if let Some(agent) = &mut self.links.agent {
+                agent.tabs.home = None;
+            }
+        }
+        if self.current == index {
             self.agent_cursor_goes();
             self.enter_space(0, None, window, cx);
         }
@@ -431,9 +495,12 @@ impl BrowserWindow {
             .chain(&self.spaces[index].favorites)
             .map(|tab| tab.id)
             .collect();
-        for tab in closing {
-            self.remove_tab(tab, window, cx);
-        }
+        let closed_tabs = !closing.is_empty();
+        self.agent_closing(super::agent_tabs::Closer::Agent, |this| {
+            for tab in closing {
+                this.remove_tab(tab, window, cx);
+            }
+        });
         // Gone from the list too, so that nothing, not even a shortcut
         // pressed in the window, takes it back there.
         if self.current != index {
@@ -442,10 +509,25 @@ impl BrowserWindow {
                 self.current -= 1;
             }
         }
+        self.agent_row_check();
         cx.notify();
-        was_in
+        Left {
+            home: was_in,
+            closed_tabs,
+        }
     }
+}
 
+/// What [`BrowserWindow::agent_leaves_space`] did.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Left {
+    /// The agent's new tabs went in that space; now they go in Agents.
+    pub(crate) home: bool,
+    /// It had tabs there, which are closed.
+    pub(crate) closed_tabs: bool,
+}
+
+impl BrowserWindow {
     /// Asks the person, in the agent's window, whether the agent may go into
     /// a space. What they press comes back on the channel; a question that
     /// is replaced or dropped answers nothing, which is a no.
@@ -458,10 +540,11 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) -> Option<futures::channel::oneshot::Receiver<Grant>> {
         // A question for the person is the one thing an agent's window
-        // comes forward for: behind theirs, it would wait unseen. But it
-        // does not take the keyboard or bring Orbit forward, so what the
-        // person was typing elsewhere goes on going there.
-        crate::window_chrome::show_in_front_quietly(window, cx);
+        // comes forward for: behind theirs, or behind another app, it would
+        // wait unseen while the agent waits on it. So Orbit comes to the
+        // front with this window on top, as a call or a timer would.
+        cx.activate(true);
+        window.activate_window();
         let agent = self.links.agent.as_mut()?;
         let (answer, heard) = futures::channel::oneshot::channel();
         agent.asking = Some(Asking {
@@ -718,9 +801,10 @@ impl BrowserWindow {
             ),
             AgentState::TakenOver => button("agent-resume", "Hand back").on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
-                    this.agent_resume(cx)
+                    this.agent_resume(cx);
+                    this.agent_follows_again(window, cx);
                 }),
             ),
             AgentState::Finished => button("agent-keep", "Open in my window").on_mouse_down(
@@ -907,6 +991,15 @@ impl BrowserWindow {
     }
 
     /// Whether the person has taken the window over from the agent.
+    /// Whether the person has taken over, readable off the main thread.
+    pub(crate) fn agent_taken(&self) -> Arc<AtomicBool> {
+        self.links
+            .agent
+            .as_ref()
+            .map(|agent| agent.taken.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn agent_is_paused(&self) -> bool {
         self.links
             .agent
@@ -956,6 +1049,7 @@ impl BrowserWindow {
         if let Some(agent) = &mut self.links.agent {
             if agent.state == AgentState::Working {
                 agent.state = AgentState::TakenOver;
+                agent.taken.store(true, Ordering::SeqCst);
                 agent.cursor = None;
                 cx.notify();
             }
@@ -967,6 +1061,7 @@ impl BrowserWindow {
         if let Some(agent) = &mut self.links.agent {
             if agent.state == AgentState::TakenOver {
                 agent.state = AgentState::Working;
+                agent.taken.store(false, Ordering::SeqCst);
                 agent.doing = "Idle".into();
                 cx.notify();
             }
@@ -985,7 +1080,7 @@ impl BrowserWindow {
     }
 
     /// The cursor was over a page that is no longer the one showing.
-    fn agent_cursor_goes(&mut self) {
+    pub(super) fn agent_cursor_goes(&mut self) {
         if let Some(agent) = &mut self.links.agent {
             agent.cursor = None;
         }
@@ -993,16 +1088,31 @@ impl BrowserWindow {
 
     /// Sends the cursor to a point of the page, where the agent is about to
     /// click or type. It gets there in [`GLIDE`].
-    pub(crate) fn agent_points(&mut self, x: f64, y: f64, clicks: bool, cx: &mut Context<Self>) {
+    pub(crate) fn agent_points(
+        &mut self,
+        tab: u64,
+        x: f64,
+        y: f64,
+        clicks: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let shows = self.active == Some(tab);
         let Some(agent) = &mut self.links.agent else {
             return;
         };
+        // Over a tab out of sight there is nothing to point at.
+        if !shows {
+            agent.cursor = None;
+            cx.notify();
+            return;
+        }
         let to = (x as f32, y as f32);
         // Its first move comes in from the page's top left corner.
         let (from, moves) = agent
             .cursor
             .map_or(((24., 24.), 0), |cursor| (cursor.to, cursor.moves + 1));
         agent.cursor = Some(Cursor {
+            tab,
             from,
             to,
             moves,
@@ -1062,7 +1172,7 @@ impl BrowserWindow {
         )
     }
 
-    fn agent_is_working(&self) -> bool {
+    pub(super) fn agent_is_working(&self) -> bool {
         self.links
             .agent
             .as_ref()
@@ -1076,7 +1186,12 @@ impl BrowserWindow {
     pub(super) fn render_agent_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let agent = self.links.agent.as_ref()?;
         let (dot, doing) = Self::agent_status(agent);
-        let in_space = self.agent_space().map(|(_, name)| name);
+        // The space of the page showing, which is what it is signed in as:
+        // not where the agent's next tab goes, which can be another.
+        let in_space = self
+            .active
+            .and_then(|tab| self.agent_tab_space(tab).ok().flatten())
+            .map(|(_, name)| name);
         // Three things, each in its place: who and where on the left, the
         // address in the middle, and on the right what it is doing and what
         // the person can do about it.
@@ -1167,7 +1282,9 @@ impl BrowserWindow {
     /// goes through it to the page.
     pub(super) fn render_agent_cursor(&self) -> Option<AnyElement> {
         let agent = self.links.agent.as_ref()?;
-        let cursor = agent.cursor?;
+        let cursor = agent
+            .cursor
+            .filter(|cursor| self.active == Some(cursor.tab))?;
         let whole = GLIDE + RIPPLE;
         let glide = GLIDE.as_secs_f32() / whole.as_secs_f32();
         // An arrow of the agent's own: not the system's, so nobody takes it

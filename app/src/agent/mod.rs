@@ -56,6 +56,17 @@ struct Agent {
     refs: HashMap<u64, tools::TabRefs>,
     /// The person closed its window, which stops it for good.
     stopped: bool,
+    /// The last call it started was `release`: it said it was done. A
+    /// window closed while that holds and no call is on the way only ends
+    /// that task, and its next `open` opens a new one, in the Agents space.
+    /// Closed while a call is on the way, it stops the agent, as ever.
+    released: bool,
+    /// How many of its calls are on the way.
+    in_flight: usize,
+    /// Each of the person's spaces it went into on the person's say, and
+    /// how: what lets it act in its tabs there. Allow once lasts until it
+    /// goes into another space.
+    entries: HashMap<u64, Entry>,
     /// Which of the person's spaces its window is in, and on what terms:
     /// `None` in the Agents space.
     in_space: Option<(u64, Entry)>,
@@ -112,15 +123,25 @@ impl Live {
         self.0.store(false, Ordering::SeqCst);
     }
 
+    fn ended(&self) -> bool {
+        !self.0.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn check(&self) -> Result<(), Error> {
         match self.0.load(Ordering::SeqCst) {
             true => Ok(()),
-            false => Err(Error::new(
-                code::REFUSED,
-                "That was not done: while it was on its way, the person turned agents off or \
-                 changed which spaces you may use. Call `spaces` to see where you are now.",
-            )),
+            false => Err(Self::called_off()),
         }
+    }
+
+    /// What a call that was called off answers.
+    pub(crate) fn called_off() -> Error {
+        Error::new(
+            code::REFUSED,
+            "That was not done, or not all of it: while it was on its way, the person turned \
+             agents off or changed which spaces you may use, or you left a space you were let \
+             into once. Call `spaces` to see where you are now.",
+        )
     }
 }
 
@@ -211,6 +232,9 @@ fn receive(message: Inbound, cx: &mut App) {
                     window: None,
                     refs: HashMap::new(),
                     stopped: false,
+                    released: false,
+                    in_flight: 0,
+                    entries: HashMap::new(),
                     in_space: None,
                     notice: None,
                     live: Live::new(),
@@ -344,6 +368,17 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
     let current = window
         .and_then(|window| window.update(cx, |this, _, _| this.agent_space()).ok())
         .flatten();
+    // The space of its current tab, which can be another.
+    let working = window
+        .and_then(|window| {
+            window
+                .update(cx, |this, _, _| {
+                    let tab = this.agent_tab(None)?;
+                    Some((tab, this.agent_tab_space(tab).ok()?))
+                })
+                .ok()
+        })
+        .flatten();
     let access = Access::load();
     let mut listed = vec![json!({ "id": "agents", "name": "Agents", "level": "allowed" })];
     let mut lines = vec!["- Agents (yours; signed in nowhere)".to_string()];
@@ -363,7 +398,13 @@ fn spaces(connection: u64, cx: &mut App) -> Value {
         Some((id, name)) => (id.to_string(), name.as_str()),
         None => ("agents".to_string(), "Agents"),
     };
-    lines.push(format!("Your window is in {at}."));
+    lines.push(format!("Tabs you open go in {at}."));
+    if let Some((tab, space)) = working {
+        let name = space.map_or("Agents".to_string(), |(_, name)| name);
+        if name != at {
+            lines.push(format!("Your current tab, t{tab}, is in {name}."));
+        }
+    }
     json!({
         "text": lines.join("\n"),
         "spaces": listed,
@@ -400,7 +441,78 @@ pub fn space_levels(cx: &App) -> Value {
 pub(crate) fn note_space(connection: u64, space: Option<(u64, Entry)>, cx: &mut App) {
     if let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) {
         agent.in_space = space;
+        // Allow once was for that visit: going anywhere else ends it, for
+        // the tabs it opened there too.
+        // What its calls still had on the way in such a space is not done,
+        // unless it is going right back in on the same terms.
+        let going_to = space.map(|(id, _)| id);
+        let ends = agent
+            .entries
+            .iter()
+            .any(|(id, entry)| *entry == Entry::Once && Some(*id) != going_to);
+        agent.entries.retain(|_, entry| *entry == Entry::Allowed);
+        if ends {
+            cancel_calls(agent);
+        }
+        if let Some((id, entry)) = space {
+            agent.entries.insert(id, entry);
+        }
     }
+}
+
+/// Ends what an agent's calls on the way still had to do. The token stays
+/// ended until none is on the way, so a call that was waiting cannot pick
+/// up a new one and go on; the next call after them gets a new one
+/// ([`renew_calls`]).
+fn cancel_calls(agent: &mut Agent) {
+    agent.live.end();
+    renew_calls(agent);
+}
+
+/// A new token for an agent whose token ended, once none of its calls is on
+/// the way.
+fn renew_calls(agent: &mut Agent) {
+    if agent.in_flight == 0 && agent.live.ended() {
+        agent.live = Live::new();
+    }
+}
+
+/// Whether an agent may act in a tab of `space` (`None`, the Agents space,
+/// it always may): the space still lets it in, at the level it has now,
+/// on the terms it went in on. Asked of the tab a call acts on, whichever
+/// space the agent's new tabs go in.
+pub(crate) fn check_tab_space(
+    connection: u64,
+    tab: u64,
+    space: Option<(u64, String)>,
+    cx: &mut App,
+) -> Result<(), Error> {
+    let Some((space, name)) = space else {
+        return Ok(());
+    };
+    let agent = cx
+        .global::<Agents>()
+        .agents
+        .get(&connection)
+        .ok_or_else(tools::gone)?;
+    // A tab that got there some other way came in on no answer of theirs.
+    let entry = agent.entries.get(&space).copied().unwrap_or(Entry::Allowed);
+    let level = Access::load().level(space);
+    if may_stay(level, entry) {
+        return Ok(());
+    }
+    let why = match level {
+        Level::Ask => format!(
+            "{name} asks the person first, and you are no longer let in there: you went into \
+             another space since they allowed you once. Call `switch_space` with {name:?} to \
+             ask again"
+        ),
+        _ => format!("{name} is closed to agents now"),
+    };
+    Err(Error::new(
+        code::REFUSED,
+        format!("Nothing was done in t{tab}: {why}. `tabs` lists your tabs and their spaces."),
+    ))
 }
 
 /// The check every call makes, as it starts and again before it does
@@ -452,6 +564,7 @@ fn send_back(connection: u64, space: u64, name: &str, level: Level, cx: &mut App
     };
     let window = agent.window;
     let was_in = agent.in_space.is_some_and(|(noted, _)| noted == space);
+    let entered = agent.entries.contains_key(&space);
     let left = window
         .and_then(|window| {
             window
@@ -460,27 +573,42 @@ fn send_back(connection: u64, space: u64, name: &str, level: Level, cx: &mut App
                 })
                 .ok()
         })
-        .unwrap_or(false);
-    if !(left || was_in) {
+        .unwrap_or_default();
+    if !(left.home || left.closed_tabs || was_in || entered) {
         return;
     }
     let Some(agent) = cx.global_mut::<Agents>().agents.get_mut(&connection) else {
         return;
     };
-    agent.in_space = None;
+    let home = left.home || was_in;
+    if home {
+        agent.in_space = None;
+    }
+    agent.entries.remove(&space);
+    // Whatever its calls had on the way, in that space or another, is not
+    // done: its tabs there are gone, and it is told why first.
     agent.refs.clear();
-    agent.live.end();
-    agent.live = Live::new();
+    cancel_calls(agent);
     let what = match level {
         Level::Ask => format!("set {name} to ask first again"),
         _ => format!("closed {name} to agents"),
     };
+    let closed = match left.closed_tabs {
+        true => format!("the tabs you had in {name} are closed"),
+        false => format!("you may no longer act in {name}"),
+    };
+    let then = match home {
+        true => format!(
+            "so {closed}, and the tabs you open from here go in the Agents space, signed in \
+             nowhere"
+        ),
+        false => format!("so {closed}"),
+    };
     agent.notice = Some(Error::new(
         code::REFUSED,
         format!(
-            "Nothing was done: the person {what}, so your window is back in the Agents \
-             space, signed in nowhere, and the tabs you had in {name} are closed. Tell them \
-             what you were doing there. `spaces` lists where you may go now."
+            "Nothing was done: the person {what}, {then}. Tell them what you were doing \
+             there. `spaces` lists where you may go now."
         ),
     ));
     log::info!("agents: sent an agent's window out of a space it may no longer be in");
