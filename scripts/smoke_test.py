@@ -2195,6 +2195,21 @@ def press_escape(ctx):
     return run_osascript(["-e", script]) or None
 
 
+# What a CEF without patches/cef/cef-media-float.patch says at startup, such
+# as the stock one CI downloads (crates/gpui-cef/src/platform/cef/float.rs).
+CANNOT_FLOAT = "this CEF cannot float videos by itself"
+
+
+def require_floating(ctx):
+    """Leaves a check of floating out on a CEF that cannot float videos. The
+    codec build has the patch, so there it is a failure, not a skip."""
+    if CANNOT_FLOAT not in ctx.app_log():
+        return
+    if ctx.app and bundle_has_codecs(ctx.app.bundle):
+        raise Failed(f"the codec build says {CANNOT_FLOAT!r}: is cef-media-float.patch applied?")
+    raise Unavailable(f"stock CEF says {CANNOT_FLOAT!r}, see docs/codecs.md")
+
+
 # A short video with sound, from scripts/testdata/float.mp4, playing in a loop.
 PLAY_VIDEO = r"""(async (data) => {
   const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
@@ -2209,6 +2224,7 @@ PLAY_VIDEO = r"""(async (data) => {
 
 @check("float-video", "A video with sound floats on leaving its tab and lands on return")
 def check_float_video(ctx):
+    require_floating(ctx)
     page = ctx.fresh_tab("float")
     if page.eval(
         PLAY_VIDEO % json.dumps(base64.b64encode((ROOT / "scripts/testdata/float.mp4").read_bytes()).decode()),
@@ -2241,6 +2257,7 @@ OWN_HANDLER = """(() => {
 
 @check("float-video-own-handler", "A page that floats its own video is asked, and given no click")
 def check_float_video_own_handler(ctx):
+    require_floating(ctx)
     page = ctx.fresh_tab("float-own")
     page.eval(OWN_HANDLER)
     if page.eval(

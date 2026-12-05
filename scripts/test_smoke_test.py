@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import unittest.mock
 
@@ -306,6 +307,24 @@ class Results(unittest.TestCase):
         row = smoke.run_check(smoke.Context(0, None, None), "a", "A", unavailable, {})
         self.assertEqual((row.status, row.detail), (smoke.SKIPPED, "no way here"))
 
+    def test_floating_is_left_out_on_a_cef_that_says_it_cannot_but_not_on_the_codec_build(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = pathlib.Path(folder) / "app.log"
+            log.write_text("")
+            ctx = smoke.Context(0, None, None, log=log)
+            # Nothing said, so the check runs.
+            smoke.require_floating(ctx)
+            log.write_text(f"INFO  gpui_cef::platform::imp::float] {smoke.CANNOT_FLOAT}\n")
+            with self.assertRaises(smoke.Unavailable):
+                smoke.require_floating(ctx)
+            bundle = pathlib.Path(folder) / "Orbit.app"
+            framework = bundle / "Contents/Frameworks/Chromium Embedded Framework.framework"
+            (framework / "Resources").mkdir(parents=True)
+            (framework / "Resources/orbit-cef-build.json").write_text("{}")
+            ctx.app = types.SimpleNamespace(bundle=bundle)
+            with self.assertRaises(smoke.Failed):
+                smoke.require_floating(ctx)
+
     def test_once_the_app_is_gone_the_rest_say_so(self):
         class Gone:
             def poll(self):
@@ -551,6 +570,10 @@ class Sources(unittest.TestCase):
 
     def source(self, path):
         return (smoke.ROOT / path).read_text()
+
+    def test_a_cef_that_cannot_float_says_what_the_float_checks_look_for(self):
+        float_rs = self.source("crates/gpui-cef/src/platform/cef/float.rs")
+        self.assertIn(f'"{smoke.CANNOT_FLOAT}"', float_rs)
 
     def test_every_command_a_check_runs_is_in_the_table(self):
         table = self.source("app/src/actions.rs").split("commands![", 1)[1]
