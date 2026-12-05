@@ -2195,11 +2195,12 @@ def press_escape(ctx):
     return run_osascript(["-e", script]) or None
 
 
-# A short video with sound, from scripts/testdata/float.mp4, playing in a loop.
+# A short video with sound, from scripts/testdata/float.webm, playing in a loop.
+# VP9 and Opus, which stock CEF plays too, unlike H.264 and AAC (docs/codecs.md).
 PLAY_VIDEO = r"""(async (data) => {
   const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
   const video = Object.assign(document.createElement('video'), {
-    src: URL.createObjectURL(new Blob([bytes], {type: 'video/mp4'})), loop: true});
+    src: URL.createObjectURL(new Blob([bytes], {type: 'video/webm'})), loop: true});
   video.style.cssText = 'width: 320px; height: 180px';
   document.body.append(video);
   await video.play();
@@ -2211,7 +2212,7 @@ PLAY_VIDEO = r"""(async (data) => {
 def check_float_video(ctx):
     page = ctx.fresh_tab("float")
     if page.eval(
-        PLAY_VIDEO % json.dumps(base64.b64encode((ROOT / "scripts/testdata/float.mp4").read_bytes()).decode()),
+        PLAY_VIDEO % json.dumps(base64.b64encode((ROOT / "scripts/testdata/float.webm").read_bytes()).decode()),
         await_promise=True, gesture=True) != "playing":
         raise Failed("the test video did not play")
     # Orbit hears a tab only once CEF says it is audible.
@@ -2244,7 +2245,7 @@ def check_float_video_own_handler(ctx):
     page = ctx.fresh_tab("float-own")
     page.eval(OWN_HANDLER)
     if page.eval(
-        PLAY_VIDEO % json.dumps(base64.b64encode((ROOT / "scripts/testdata/float.mp4").read_bytes()).decode()),
+        PLAY_VIDEO % json.dumps(base64.b64encode((ROOT / "scripts/testdata/float.webm").read_bytes()).decode()),
         await_promise=True, gesture=True) != "playing":
         raise Failed("the test video did not play")
     # Until the activation from starting it has run out (5 seconds), so that
