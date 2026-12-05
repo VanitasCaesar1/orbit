@@ -2269,58 +2269,6 @@ def check_float_video_own_handler(ctx):
     return f"asked with no activation ({asked[0].get('details')}), floated, and back on return"
 
 
-# After everything that needs a working window: an unanswered print dialog
-# keeps its page waiting, and the restart that follows clears it away.
-@check("print", "window.print() returns and leaves the app standing")
-def check_print(ctx):
-    page = ctx.page("/target?print=1")
-    started = time.monotonic()
-    pending = page.eval_later("window.print(); 'done'")
-
-    def returned(timeout):
-        try:
-            return page.eval_result(pending, timeout) == "done"
-        except CdpTimeout:
-            return False
-
-    done = returned(8)
-    if not ctx.app_alive():
-        raise Failed("the app went down when a page called window.print()")
-    if done:
-        seconds = time.monotonic() - started
-        if page.eval("1 + 1") != 2:
-            raise Failed("window.print() returned and the page stopped answering")
-        return (
-            f"it returned after {seconds:.1f} seconds and the page went on. "
-            "Whether a print dialog showed cannot be seen from here"
-        )
-    # A page waits in print() for as long as the dialog is open, in any browser.
-    ctx.avoid.add(page.target["id"])
-    error = press_escape(ctx)
-    done = returned(8)
-    if not ctx.app_alive():
-        raise Failed("the app went down while a page waited in window.print()")
-    if done:
-        ctx.avoid.discard(page.target["id"])
-        return (
-            "it waited, as it does while a print dialog is open, and went on "
-            "once Escape was pressed"
-        )
-    if error:
-        raise Unavailable(
-            "window.print() is still waiting after 16 seconds, as it would on "
-            f"an open print dialog, and Escape could not be pressed here: {error}"
-        )
-    raise Failed(
-        "window.print() had not returned after 16 seconds, Escape included: "
-        "the page hangs. The app is still up"
-    )
-
-
-# The rest stop the app and start it again in the same HOME. Each leaves it
-# running, or says that it would not start.
-
-
 def close_every_window(ctx, url):
     """Closes every window, the one with `url` showing last, and waits for
     the app to be left running with none. Returns what the session says."""
@@ -2395,6 +2343,58 @@ def check_last_window(ctx):
         "with every window closed the app stayed up; New Window brought the window "
         "back with its tab, and so did a link from outside, with the link beside it"
     )
+
+
+# After everything that needs a working window: an unanswered print dialog
+# keeps its page waiting, and the restart that follows clears it away.
+@check("print", "window.print() returns and leaves the app standing")
+def check_print(ctx):
+    page = ctx.page("/target?print=1")
+    started = time.monotonic()
+    pending = page.eval_later("window.print(); 'done'")
+
+    def returned(timeout):
+        try:
+            return page.eval_result(pending, timeout) == "done"
+        except CdpTimeout:
+            return False
+
+    done = returned(8)
+    if not ctx.app_alive():
+        raise Failed("the app went down when a page called window.print()")
+    if done:
+        seconds = time.monotonic() - started
+        if page.eval("1 + 1") != 2:
+            raise Failed("window.print() returned and the page stopped answering")
+        return (
+            f"it returned after {seconds:.1f} seconds and the page went on. "
+            "Whether a print dialog showed cannot be seen from here"
+        )
+    # A page waits in print() for as long as the dialog is open, in any browser.
+    ctx.avoid.add(page.target["id"])
+    error = press_escape(ctx)
+    done = returned(8)
+    if not ctx.app_alive():
+        raise Failed("the app went down while a page waited in window.print()")
+    if done:
+        ctx.avoid.discard(page.target["id"])
+        return (
+            "it waited, as it does while a print dialog is open, and went on "
+            "once Escape was pressed"
+        )
+    if error:
+        raise Unavailable(
+            "window.print() is still waiting after 16 seconds, as it would on "
+            f"an open print dialog, and Escape could not be pressed here: {error}"
+        )
+    raise Failed(
+        "window.print() had not returned after 16 seconds, Escape included: "
+        "the page hangs. The app is still up"
+    )
+
+
+# The rest stop the app and start it again in the same HOME. Each leaves it
+# running, or says that it would not start.
 
 
 @check("crash-restore", "Tabs come back after the app is killed")
