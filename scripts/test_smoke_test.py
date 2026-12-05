@@ -535,6 +535,9 @@ class Order(unittest.TestCase):
         # A print dialog nobody answers is cleared by the restart after it.
         self.before("dialog-prompt", "print")
         self.assertEqual(self.ids.index("print") + 1, self.ids.index("crash-restore"))
+        # Closing the last window needs a window that works, so it goes
+        # before a dialog that may still be up.
+        self.before("last-window", "print")
 
     def test_none_of_the_new_checks_is_expected_to_fail(self):
         new = self.ids[self.ids.index("url-handler") :]
