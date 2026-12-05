@@ -6,6 +6,7 @@ client, the CDP session, the test site and the reporting.
 
 import base64
 import http.client
+import inspect
 import json
 import os
 import pathlib
@@ -538,6 +539,21 @@ class Order(unittest.TestCase):
         # Closing the last window needs a window that works, so it goes
         # before a dialog that may still be up.
         self.before("last-window", "print")
+
+    def test_no_tab_opens_unclicked_in_the_private_window(self):
+        # A tab opened with no click goes to the window in front, which the
+        # private window stays until last-window closes it, and nothing in
+        # it is saved: every check after would open its tabs from there.
+        # This sees tab_in_front called in a check itself, not via a helper.
+        unclicked = [
+            check_id
+            for check_id, _, run in smoke.CHECKS
+            if "tab_in_front(" in inspect.getsource(run)
+        ]
+        self.assertIn("renderer-crash", unclicked)
+        for check_id in unclicked:
+            self.before(check_id, "private-window")
+        self.assertEqual(self.ids.index("private-window") + 1, self.ids.index("last-window"))
 
     def test_none_of_the_new_checks_is_expected_to_fail(self):
         new = self.ids[self.ids.index("url-handler") :]

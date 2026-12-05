@@ -904,7 +904,7 @@ class Context:
     def tab_in_front(self, name):
         """Opens a tab without a click on any page, for when the tab showing
         is dead: a click cannot reach a tab behind it, so every check after
-        would fail for that alone."""
+        would fail for that alone. The tab goes to the window in front."""
         self.tabs_opened += 1
         url = self.site.url(tab_path("/target", name, self.tabs_opened))
         self.page_request("dev", "open", url=url)
@@ -2101,50 +2101,6 @@ def has_cookie(page, name):
     return COOKIE.format(name) in page.eval("document.cookie")
 
 
-@check("private-window", "A private window shares no cookies and is not saved")
-def check_private_window(ctx):
-    ctx.core_page()
-    normal = ctx.page("/target?cookies=normal")
-    normal.eval(f"document.cookie = '{COOKIE.format('normal')}; path=/; max-age=3600'; 1")
-    if not has_cookie(normal, "normal"):
-        raise Failed("a normal tab could not set a cookie on the test site")
-    windows = len(session_windows(ctx.session())) if ctx.app else 0
-    pages = {target.get("id") for target in ctx.targets() if is_page(target)}
-    mark = ctx.command("New Private Window")
-
-    def opened():
-        new = [t for t in ctx.targets() if is_page(t) and t.get("id") not in pages]
-        return new[0] if new else None
-
-    target = wait_until(opened, 10, 0.25)
-    if not target:
-        raise Failed(f"New Private Window opened no page{ctx.said(mark)}")
-    # Not a tab for the checks after this: nothing in it is saved.
-    ctx.avoid.add(target["id"])
-    private = ctx.attach(target)
-    url = ctx.site.url("/target?cookies=private")
-    ctx.notes["private_url"] = url
-    error = private.goto(url).get("errorText")
-    if error:
-        raise Failed(f"the test site did not load in the new window: {error}")
-    if has_cookie(private, "normal"):
-        raise Failed("the new window sees a cookie set in a normal tab: it is not private")
-    private.eval(f"document.cookie = '{COOKIE.format('private')}; path=/; max-age=3600'; 1")
-    if not has_cookie(private, "private"):
-        raise Failed("the private window could not set a cookie of its own")
-    if has_cookie(normal, "private"):
-        raise Failed("a cookie set in the private window shows up in a normal tab")
-    # Long enough for a save, had there been one.
-    time.sleep(SAVE_DELAY + 1.5)
-    session = ctx.session()
-    if url in session_tabs(session) or len(session_windows(session)) != windows:
-        raise Failed(
-            f"{SESSION_FILE} has {len(session_windows(session))} windows where it "
-            f"had {windows}: the private window is being saved"
-        )
-    return f"no cookie crosses either way, and {SESSION_FILE} leaves the window out"
-
-
 # Last of the first run: the tab stays dead until recovery exists.
 @check("renderer-crash", "A renderer crash shows recovery")
 def check_renderer_crash(ctx):
@@ -2267,6 +2223,53 @@ def check_float_video_own_handler(ctx):
     if not wait_until(lambda: not page.eval("!!document.pictureInPictureElement"), 5, 0.2):
         raise Failed(f"coming back to the tab left the video floating{ctx.said(mark)}")
     return f"asked with no activation ({asked[0].get('details')}), floated, and back on return"
+
+
+# Its window stays in front, where a tab opened with no click lands, and
+# nothing in it is saved. So it comes after every check that opens one, and
+# right before last-window, which closes every window, this one too.
+@check("private-window", "A private window shares no cookies and is not saved")
+def check_private_window(ctx):
+    ctx.core_page()
+    normal = ctx.page("/target?cookies=normal")
+    normal.eval(f"document.cookie = '{COOKIE.format('normal')}; path=/; max-age=3600'; 1")
+    if not has_cookie(normal, "normal"):
+        raise Failed("a normal tab could not set a cookie on the test site")
+    windows = len(session_windows(ctx.session())) if ctx.app else 0
+    pages = {target.get("id") for target in ctx.targets() if is_page(target)}
+    mark = ctx.command("New Private Window")
+
+    def opened():
+        new = [t for t in ctx.targets() if is_page(t) and t.get("id") not in pages]
+        return new[0] if new else None
+
+    target = wait_until(opened, 10, 0.25)
+    if not target:
+        raise Failed(f"New Private Window opened no page{ctx.said(mark)}")
+    # Not a tab for the checks after this: nothing in it is saved.
+    ctx.avoid.add(target["id"])
+    private = ctx.attach(target)
+    url = ctx.site.url("/target?cookies=private")
+    ctx.notes["private_url"] = url
+    error = private.goto(url).get("errorText")
+    if error:
+        raise Failed(f"the test site did not load in the new window: {error}")
+    if has_cookie(private, "normal"):
+        raise Failed("the new window sees a cookie set in a normal tab: it is not private")
+    private.eval(f"document.cookie = '{COOKIE.format('private')}; path=/; max-age=3600'; 1")
+    if not has_cookie(private, "private"):
+        raise Failed("the private window could not set a cookie of its own")
+    if has_cookie(normal, "private"):
+        raise Failed("a cookie set in the private window shows up in a normal tab")
+    # Long enough for a save, had there been one.
+    time.sleep(SAVE_DELAY + 1.5)
+    session = ctx.session()
+    if url in session_tabs(session) or len(session_windows(session)) != windows:
+        raise Failed(
+            f"{SESSION_FILE} has {len(session_windows(session))} windows where it "
+            f"had {windows}: the private window is being saved"
+        )
+    return f"no cookie crosses either way, and {SESSION_FILE} leaves the window out"
 
 
 def close_every_window(ctx, url):
